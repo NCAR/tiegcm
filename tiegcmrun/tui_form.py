@@ -62,7 +62,7 @@ class FormState:
         self.mode = mode
         self.cond = cond                        # cond(field, values) -> shown?
         self.warn = warn or {}                  # path -> fn(values) -> warning or None
-        self.context = context or {}            # __engage/__benchmark/__coupling flags
+        self.context = context or {}            # __engage/__benchmark flags
         self.values = {f.path: ("" if f.default is None else f.default) for f in fields}
         self.overridden = set()
         self.derive_errors = {}
@@ -343,7 +343,8 @@ def _derive_registry():
     """Return {path: (fn(values) -> default, deps)}, built on tiegcmrun's own functions."""
     from misc import (resolution_solver, get_mtime, select_source_defaults, find_file,
                       select_latest_gpi, file_covers, mres_to_nres_grid, default_make_file,
-                      gswm_allowed, he_coefs_pattern, GSWM_PATTERNS, history_dir)
+                      gswm_allowed, he_coefs_pattern, GSWM_PATTERNS, history_dir, build_dir,
+                      build_exe)
     from namelist_solver import (inp_pri_date, inp_prihist, inp_sechist, inp_mxhist,
                                   inp_pri_out, inp_sec_out, inp_sec_date, cadence_step,
                                   lbc_other_set)
@@ -491,15 +492,48 @@ def _derive_registry():
         return found if found is not None else ""
 
     def _rundir(sub):
-        # <parentdir>/<sub>; no parentdir: one flat dir; coupled: everything in parentdir
+        # <parentdir>/<sub>; no parentdir: one flat dir; coupled: everything in parentdir;
+        # a build (-oc): the objects in <build dir>/exec, everything else beside them
         def fn(v):
             pd = v["model.data.parentdir"]
             if v.get("__engage"):
                 return pd
             if not _is_set(pd):
                 return "." if sub == "exec" else v["model.data.execdir"]
+            if v.get("__onlycompile") and sub != "exec":
+                return pd
             return os.path.join(str(pd), sub)
         return fn
+
+    def _modeldir(v):
+        return v.get("model.data.modeldir") or tiegcm_env("TIEGCMHOME") or ""
+
+    def _parentdir(v):
+        cfg = v.get("__engage_cfg") or {}
+        if cfg.get("parentdir"):
+            return cfg["parentdir"]
+        if v.get("__onlycompile"):
+            # one build per resolution: <modeldir>/tiegcm_<res>
+            return build_dir(_modeldir(v), v["model.specification.horires"])
+        return "."
+
+    def _modelexe(v):
+        cfg = v.get("__engage_cfg") or {}
+        if v.get("__onlycompile") and _is_set(v["model.data.parentdir"]):
+            return os.path.join(str(v["model.data.parentdir"]), "tiegcm.exe")
+        if v.get("__engage") and cfg.get("horires") is not None:
+            # the spin-up resolution's build; tiegcmrun links it into the run directory
+            return build_exe(tiegcm_env("TIEGCMHOME") or "", cfg["horires"])
+        return os.path.join(v["model.data.execdir"], "tiegcm.exe")
+
+    def _coupled_modelexe(v):
+        cfg = v.get("__engage_cfg") or {}
+        if v.get("__engage") and cfg.get("horires_coupled") is not None:
+            # the coupled resolution's build (D: the one spin-up and coupled executable)
+            if _engage_same_grid(cfg):
+                return v["model.data.modelexe"]
+            return build_exe(tiegcm_env("TIEGCMHOME") or "", cfg["horires_coupled"])
+        return os.path.join(v["model.data.execdir"], "tiegcm.x")
 
     def _histdir_job(v):
         return history_dir({"parentdir": v.get("model.data.parentdir"),
@@ -516,7 +550,7 @@ def _derive_registry():
             try:
                 out = select_resource_defaults(probe, {})[index]
             except (ValueError, TypeError, KeyError):
-                return (1, 128, 128)[index]         # an aitken model the table does not know
+                return (1, 128, 128)[index]         # a node model config/machines.yaml does not know
             if index == 2:                          # no more ranks per node than cores
                 try:
                     out = min(int(out), int(v.get(f"job.{machine}.resource.ncpus")))
@@ -534,8 +568,7 @@ def _derive_registry():
                                           ["model.specification.mres"]),
         "inp.STEP":                      (res(3), ["model.specification.horires"]),
         "model.data.modeldir":  (lambda v: tiegcm_env("TIEGCMHOME") or "", []),
-        "model.data.parentdir": (lambda v: (v.get("__engage_cfg") or {}).get("parentdir")
-                                  or ".", []),
+        "model.data.parentdir": (_parentdir, ["model.specification.horires", "model.data.modeldir"]),
         "model.data.execdir":   (_rundir("exec"), ["model.data.parentdir"]),
         "model.data.workdir":   (_rundir("stdout"), ["model.data.parentdir", "model.data.execdir"]),
         "model.data.histdir":   (_rundir("hist"), ["model.data.parentdir", "model.data.execdir"]),
@@ -543,10 +576,10 @@ def _derive_registry():
         "model.data.log_file":  (lambda v: f'{v["model.data.workdir"]}/{v["simulation.job_name"]}.out',
                                  ["model.data.workdir", "simulation.job_name"]),
         "model.data.make":      (_make, ["model.data.modeldir", "simulation.hpc_system"]),
-        "model.data.modelexe":  (lambda v: os.path.join(v["model.data.execdir"], "tiegcm.exe"),
-                                 ["model.data.execdir"]),
-        "model.data.coupled_modelexe": (lambda v: os.path.join(v["model.data.execdir"], "tiegcm.x"),
-                                 ["model.data.execdir"]),
+        "model.data.modelexe":  (_modelexe, ["model.data.execdir", "model.data.parentdir",
+                                             "model.data.modeldir"]),
+        "model.data.coupled_modelexe": (_coupled_modelexe, ["model.data.execdir", "model.data.modelexe",
+                                                            "model.data.modeldir"]),
         "inp.LABEL": (lambda v: f'{v["simulation.job_name"]}_{v["model.specification.horires"]}'
                       f'x{v["model.specification.vertres"]}',
                       ["simulation.job_name", "model.specification.horires",
@@ -603,41 +636,27 @@ def _derive_registry():
            for key, pattern in GSWM_PATTERNS.items()},
         "inp.HE_COEFS_NCFILE": (_he_coefs, ["model.specification.horires"]),
         **{"inp." + key: (_coupled_cap(key), []) for key in COUPLED_CAPS},
-        "job.aitken.resource.model": (_eng_or_keep("model"), []),
-        "job.derecho.project_code": (_account("derecho"), []),
-        "job.derecho.queue":        (_eng_or_keep("queue"), []),
-        "job.derecho.job_priority": (_eng_or_keep("job_priority"), []),
-        "job.derecho.walltime":     (_walltime("derecho"), ["job.derecho.queue"]),
-        "job.aitken.project_code":  (_account("aitken"), []),
-        "job.aitken.queue":         (_eng_or_keep("queue"), []),
-        "job.aitken.walltime":      (_walltime("aitken"), ["job.aitken.queue"]),
-        "job.aitken.group_list":    (_eng_or_keep("group_list"), []),
-        "job.derecho.resource.select":   (_res("derecho", 0), ["model.specification.horires", "job.derecho.queue"]),
-        "job.derecho.resource.ncpus":    (_res("derecho", 1), ["model.specification.horires", "job.derecho.queue"]),
-        "job.derecho.resource.mpiprocs": (_res("derecho", 2), ["model.specification.horires", "job.derecho.queue",
-                                                               "job.derecho.resource.ncpus"]),
-        "job.derecho.nprocs": (lambda v: int(v["job.derecho.resource.select"]) * int(v["job.derecho.resource.mpiprocs"]),
-            ["job.derecho.resource.select", "job.derecho.resource.mpiprocs"]),
-        "job.aitken.resource.select":   (_res("aitken", 0), ["model.specification.horires", "job.aitken.resource.model", "job.aitken.queue"]),
-        "job.aitken.resource.ncpus":    (_res("aitken", 1), ["model.specification.horires", "job.aitken.resource.model", "job.aitken.queue"]),
-        "job.aitken.resource.mpiprocs": (_res("aitken", 2), ["model.specification.horires", "job.aitken.resource.model", "job.aitken.queue",
-                                                             "job.aitken.resource.ncpus"]),
-        "job.aitken.nprocs": (lambda v: int(v["job.aitken.resource.select"]) * int(v["job.aitken.resource.mpiprocs"]),
-            ["job.aitken.resource.select", "job.aitken.resource.mpiprocs"]),
     }
-    # any other scheduler machine in config/machines.yaml
-    from output_solver import CONFIG_DIR
-    from jobgen import JobGen
-    machines = JobGen(CONFIG_DIR, machine="derecho").machines
-    for name, m in machines.items():
-        if name in ("derecho", "aitken") or m.get("scheduler", "none") == "none":
+    # every scheduler machine of config/machines.yaml: job.<machine>.* (job._machine + its YAML)
+    from misc import machines_config
+    for name, m in machines_config().items():
+        if m.get("scheduler", "none") == "none":
             continue
         pre = f"job.{name}."
-        R[pre + "resource.select"] = (_res(name, 0), ["model.specification.horires", pre + "queue"])
-        R[pre + "resource.ncpus"] = (_res(name, 1), ["model.specification.horires", pre + "queue"])
-        R[pre + "resource.mpiprocs"] = (_res(name, 2), ["model.specification.horires", pre + "queue",
-                                                        pre + "resource.ncpus"])
+        extra = set(m.get("job_prompt_extra") or [])
+        model = [pre + "resource.model"] if "model" in extra else []
+        R[pre + "project_code"] = (_account(name), [])
+        R[pre + "queue"] = (_eng_or_keep("queue"), [])
+        for key in ("job_priority", "group_list"):
+            if key in extra:
+                R[pre + key] = (_eng_or_keep(key), [])
+        if model:
+            R[pre + "resource.model"] = (_eng_or_keep("model"), [])
         R[pre + "walltime"] = (_walltime(name), [pre + "queue"])
+        R[pre + "resource.select"] = (_res(name, 0), ["model.specification.horires"] + model + [pre + "queue"])
+        R[pre + "resource.ncpus"] = (_res(name, 1), ["model.specification.horires"] + model + [pre + "queue"])
+        R[pre + "resource.mpiprocs"] = (_res(name, 2), ["model.specification.horires"] + model + [pre + "queue",
+                                                        pre + "resource.ncpus"])
         R[pre + "nprocs"] = ((lambda v, p=pre: int(v[p + "resource.select"]) * int(v[p + "resource.mpiprocs"])),
                              [pre + "resource.select", pre + "resource.mpiprocs"])
     return R
@@ -733,6 +752,10 @@ def _validate_registry():
         return other_input_error(unknown) if unknown else None
 
     reg = {
+        "model.data.modelexe": lambda v, val: (_engage_exe_refusal("model.data.modelexe", v)
+                                               if v.get("__engage") else None),
+        "model.data.coupled_modelexe": lambda v, val: (_engage_exe_refusal("model.data.coupled_modelexe", v)
+                                                       if v.get("__engage") else None),
         "inp.SECFLDS": secflds,
         "inp.other_input": other_input,
         "inp.start_time": iso,
@@ -744,6 +767,16 @@ def _validate_registry():
     }
     for fld in ("PRISTART", "PRISTOP", "PRIHIST", "SECHIST", "SECSTART", "SECSTOP"):
         reg["inp." + fld] = fourvar
+
+    def covers(key):                                # a dated GPI/IMF file must span the run
+        def check(v, val):
+            if v.get("__benchmark"):
+                return None
+            return _misc().forcing_cover_problem(key, val, v.get("inp.start_time"),
+                                                 v.get("inp.stop_time"))
+        return check
+    for fld in ("GPI_NCFILE", "IMF_NCFILE"):
+        reg["inp." + fld] = covers(fld)
 
     def forcing(fld):                               # required by input.F without GPI
         def check(v, val):
@@ -760,9 +793,8 @@ def _validate_registry():
                 return None
             return f"required on {machine}: the PBS account (#PBS -A) the jobs are charged to"
         return check
-    from output_solver import CONFIG_DIR
-    from jobgen import JobGen
-    for name, m in JobGen(CONFIG_DIR, machine="derecho").machines.items():
+    from misc import machines_config
+    for name, m in machines_config().items():
         if m.get("scheduler", "none") != "none":
             reg[f"job.{name}.project_code"] = account(name)
     return reg
@@ -852,6 +884,9 @@ def _warn_registry():
 
     def exe_warn(path):
         def fn(v):
+            if v.get("__engage"):
+                # the same text the Finish check (_validate_registry) blocks on
+                return _engage_exe_refusal(path, v, live=True)
             if v.get("__compile") or v.get("__onlycompile"):
                 return None
             exe = str(v.get(path, "") or "").strip()
@@ -862,8 +897,11 @@ def _warn_registry():
             execdir = str(v.get("model.data.execdir", "") or "")
             if execdir and os.path.isfile(os.path.join(execdir, os.path.basename(exe))):
                 return None
-            return (f"{exe} not found — the model must be compiled before it runs. Re-run with "
-                    f"--compile/-c (build then run) or --onlycompile/-oc (build only).")
+            # the resolution to build: engage's per-role grid, else the run's
+            cfg = v.get("__engage_cfg") or {}
+            key = "horires_coupled" if path.endswith("coupled_modelexe") else "horires"
+            res = cfg.get(key, v.get("model.specification.horires"))
+            return _misc().missing_exe_message(exe, res)
         return fn
 
     derives = _derive_registry()
@@ -913,13 +951,45 @@ def _is_set(x):
     return s not in ("", "none", "null", "[null]", "[none]", "false", "0", "[]")
 
 
+def _engage_exe_refusal(path, v, live=False):
+    """Under engage: why the executable at `path` cannot run its role (misc.engage_exe_refusal), or None.
+
+    `live`: the value is the uncommitted input text, so a relative path is anchored to the run directory."""
+    cfg = v.get("__engage_cfg") or {}
+    coupled = path.endswith("coupled_modelexe")
+    try:
+        horires = float(cfg["horires_coupled"] if coupled else cfg["horires"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    exe = str(v.get(path, "") or "").strip()
+    if live and _is_set(exe) and not os.path.isabs(os.path.expanduser(exe)):
+        exe = _misc().anchor_path(exe, cfg.get("parentdir") or os.getcwd())
+    exe = os.path.expanduser(exe)
+    return _misc().engage_exe_refusal(exe, path.rsplit(".", 1)[1], coupled or _engage_same_grid(cfg),
+                                      horires, v.get("model.specification.zitop"))
+
+
+def _engage_same_grid(cfg):
+    """True when engage's spin-up and coupled grids are one resolution (GAMERA D): one executable."""
+    cfg = cfg or {}
+    try:
+        return float(cfg["horires"]) == float(cfg.get("horires_coupled", cfg["horires"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _no_scheduler(hpc):
+    """True for a config/machines.yaml machine without a batch scheduler (no job fields)."""
+    from misc import no_scheduler
+    return no_scheduler(hpc)
+
+
 def _cond_registry():
     """Return cond(field, values) -> True to show; hides fields the run would ignore."""
     def cond(f, v):
         p = f.path
         hpc = str(v.get("simulation.hpc_system", "")).strip().lower()
         bench = bool(v.get("__benchmark"))
-        coupling = bool(v.get("__coupling"))
 
         if f.name in v.get("__engage_skip", ()):
             return False
@@ -927,22 +997,23 @@ def _cond_registry():
             return False
 
         if v.get("__onlycompile"):
+            # parentdir stays: it is the build directory
             if p.startswith("inp.") or p.startswith("job."):
                 return False
             if p in ("model.data.input_file", "model.data.log_file", "simulation.job_name",
-                     "model.data.modeldir", "model.data.parentdir", "model.data.tgcmdata",
+                     "model.data.modeldir", "model.data.tgcmdata", "model.data.histdir",
                      "model.specification.segmentation"):
-                return False
-            if coupling and p == "model.data.modelexe":
                 return False
 
         # a custom input_file supplies the whole inp namelist
         if p.startswith("inp.") and _is_set(v.get("model.data.input_file")):
             return False
-        if p == "model.data.coupled_modelexe" and not coupling:
+        # only engage launches a coupled executable, and D's is the spin-up one
+        if p == "model.data.coupled_modelexe" and not (
+                v.get("__engage") and not _engage_same_grid(v.get("__engage_cfg"))):
             return False
         if p.startswith("job."):
-            if hpc == "linux":
+            if _no_scheduler(hpc):
                 return False
             if p.split(".")[1] != hpc:
                 return False
@@ -1004,9 +1075,25 @@ def build_state(args, mode="EXPERT"):
            "__benchmark": bench is not None,
            "__benchmark_name": bench,
            "__bench_inp": bench_inp,
-           "__coupling": getattr(args, "coupling", False),
            "__onlycompile": getattr(args, "onlycompile", False),
            "__compile": getattr(args, "compile", False)}
+    by_path = {f.path: f for f in fields}
+    if ctx["__onlycompile"]:
+        # the resolution first: the build directory default is named after it, and the derives
+        # are one forward pass in field order
+        spec = [f for f in fields if f.path.startswith("model.specification.")]
+        data = [f for f in fields if f.path.startswith("model.data.")]
+        first = fields.index(data[0])
+        fields = fields[:first] + spec + data + [f for f in fields[first:]
+                                                 if f not in spec and f not in data]
+        by_path["model.data.parentdir"].prompt = "Build directory"
+        by_path["model.data.modelexe"].prompt = "Executable to build"
+    elif eng is not None and eng.get("horires") is not None:
+        # one executable per resolution the GAMERA grid needs: D asks once, Q and O twice
+        from engage_solver import engage_exe_prompt
+        for key in ("modelexe", "coupled_modelexe"):
+            by_path[f"model.data.{key}"].prompt = engage_exe_prompt(
+                eng["horires"], eng.get("horires_coupled", eng["horires"]), key)
     if eng is not None:
         from engage_solver import COUPLED_DEFAULT_KEYS
         for f in fields:
@@ -1014,8 +1101,28 @@ def build_state(args, mode="EXPERT"):
                 f.level = "EXPERT"
     state = FormState(fields, _derive_registry(), _validate_registry(), mode=mode,
                       context=ctx, cond=_cond_registry(), warn=_warn_registry())
+    seed = args.get("prefill_seed") if isinstance(args, dict) else getattr(args, "prefill_seed", None)
+    if seed:
+        # before the engage / benchmark pins, so those win
+        apply_prefill_seed(state, seed)
     _seed_benchmark_engage(state)
     return state
+
+
+def apply_prefill_seed(state, seed):
+    """Set the --prefill answers ({dotted path: value}) as the user's own; the derives of the
+    other fields then follow them. Returns the paths set."""
+    done = []
+    for path, value in seed.items():
+        f = state.by_path.get(path)
+        if f is None:
+            continue
+        if f.name in _FOURVAR_FIELDS and isinstance(value, (list, tuple)):
+            value = " ".join(map(str, value))     # [0,1,0,0] -> '0 1 0 0'
+        # the same path as a typed value (load_prefill already applied misc.coerce)
+        state.set(path, copy.deepcopy(value), normalize=False)
+        done.append(path)
+    return done
 
 
 def _seed_benchmark_engage(state):
@@ -1475,7 +1582,8 @@ def run_tui_wizard(args):
             raise _FormCancelled("cancelled")
         # A failed 'gen' or a refused check re-opens the wizard on the field it names.
         drop_segmented_derived(state)
-        failed = generate_pending(state)
+        # --check writes nothing: a 'gen' stays pending
+        failed = {} if getattr(args, "check", False) else generate_pending(state)
         if not failed:
             failed = accept_problems(state, args)
             if not failed:
@@ -1517,7 +1625,9 @@ def accept_problems(state, args):
         od = apply_system_config(json.load(f), socket.gethostname())
     probe = finalize_options(copy.deepcopy(state.options_dict()), args)
     with contextlib.redirect_stdout(io.StringIO()):     # NOTEs print again on the real run
-        problems = validate_options(probe, od)
+        pending = [f"inp.{k}" for k in ("GPI_NCFILE", "IMF_NCFILE") if getattr(args, "check", False)
+                   and str((probe.get("inp") or {}).get(k)).strip().lower() == "gen"]
+        problems = validate_options(probe, od, generated=pending)
     out = {}
     paths = [f.path for f in state.visible()]
     for problem in problems:
@@ -1619,21 +1729,27 @@ def apply_accept_actions(options, args):
     if tg:
         os.environ["TIEGCMDATA"] = tg
 
-    misc.generate_pending(inp, data.get("workdir"))
+    if not getattr(args, "check", False):
+        misc.generate_pending(inp, data.get("workdir"))
 
     nocompile = not getattr(args, "compile", False) and not getattr(args, "onlycompile", False)
+    eng = getattr(args, "engage", None)
+    eng = eng if isinstance(eng, dict) else None
+    spec = options.get("model", {}).get("specification", {})
 
-    def _exe(key):
+    def _exe(key, horires):
         exe = data.get(key)
         if not exe or os.path.isfile(exe):
             return
         exe = misc.in_execdir(data.get("execdir", ""), exe)
         data[key] = exe
         if nocompile and not os.path.isfile(exe):
-            print(f"Warning: {exe} not found — the model must be compiled (--compile / --onlycompile).")
-    _exe("modelexe")
-    if getattr(args, "coupling", False):
-        _exe("coupled_modelexe")
+            print(f"Warning: {misc.missing_exe_message(exe, horires)}")
+    if eng is None:
+        _exe("modelexe", spec.get("horires"))
+    elif _engage_same_grid(eng):
+        # D: one executable, spin-up and coupled
+        data["coupled_modelexe"] = data.get("modelexe")
     return finalize_options(options, args)
 
 
@@ -1645,13 +1761,13 @@ def finalize_options(options, args):
         options.pop("inp", None)
     if data.get("modeldir"):
         data["utildir"] = os.path.join(data["modeldir"], "scripts")
-    if not getattr(args, "coupling", False):
+    if not isinstance(getattr(args, "engage", None), dict):
         data.pop("coupled_modelexe", None)
     # job = _common + the active machine's block
     job = options.get("job")
     if isinstance(job, dict):
         hpc = str(options.get("simulation", {}).get("hpc_system", "")).strip()
-        if hpc == "linux" or onlycompile:
+        if _no_scheduler(hpc) or onlycompile:
             options.pop("job", None)
         else:
             flat = {}

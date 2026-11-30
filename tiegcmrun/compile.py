@@ -14,16 +14,16 @@ def _gmake_clean(execdir):
         sys.exit(1)
 
 
-def compile_tiegcm(options, debug, coupling = False, hidra = False):
+def compile_tiegcm(options, debug, hidra = False):
     """Build TIE-GCM, restoring the caller's working directory afterwards."""
     cwd = os.getcwd()
     try:
-        _compile_tiegcm(options, debug, coupling, hidra)
+        _compile_tiegcm(options, debug, hidra)
     finally:
         os.chdir(cwd)
 
 
-def _compile_tiegcm(options, debug, coupling = False, hidra = False):
+def _compile_tiegcm(options, debug, hidra = False):
     """Compile TIE-GCM; `debug` builds a Fortran debug executable."""
     o = options
     # absolute, since the build chdirs
@@ -50,18 +50,15 @@ def _compile_tiegcm(options, debug, coupling = False, hidra = False):
     make      = o["model"]["data"].get("make") or default_make_file(
         modeldir, o["simulation"]["hpc_system"])
     if not make:
-        print(f">>> No Make fragment for hpc_system {o['simulation']['hpc_system']}: "
-              f"set model.data.make <<<")
+        print(f">>> No Make fragment for hpc_system {o['simulation']['hpc_system']} "
+              f"(config/machines.yaml make_fragment): set model.data.make <<<")
         sys.exit(1)
-    coupling  = coupling
     hidra     = hidra
 
-    if coupling == True:
-        modelexe = os.path.basename(o["model"]["data"]["coupled_modelexe"])
-        model = os.path.abspath(o["model"]["data"]["coupled_modelexe"])
-    else:
-        modelexe = os.path.basename(o["model"]["data"]["modelexe"])
-        model = os.path.abspath(o["model"]["data"]["modelexe"])
+    # one build per resolution serves standalone and coupled runs (the model decides at run time):
+    # the executable is always modelexe
+    modelexe = os.path.basename(o["model"]["data"]["modelexe"])
+    model = os.path.abspath(o["model"]["data"]["modelexe"])
     debug = debug
     input = os.path.abspath(input) if input else input
     output = os.path.abspath(output) if output else output
@@ -129,22 +126,6 @@ def _compile_tiegcm(options, debug, coupling = False, hidra = False):
 
 
     # flag files in execdir record the last build's settings; a change forces gmake clean
-    coupling_file_path = os.path.join(execdir, 'coupling')
-
-    if os.path.isfile(coupling_file_path):
-        with open(coupling_file_path, 'r') as file:
-            lastcoupling = file.read().strip().lower() == 'true'
-        if lastcoupling != coupling:
-            print(f"Clean execdir {execdir} because coupling flag switched from {lastcoupling} to {coupling}")
-            _gmake_clean(execdir)
-            with open(coupling_file_path, 'w') as file:
-                file.write(str(coupling))
-    else:
-        with open(coupling_file_path, 'w') as file:
-            file.write(str(coupling))
-        print(f"Created file coupling with coupling flag = {coupling}")
-
-
     hidra_file_path = os.path.join(execdir, 'hidra')
 
     if os.path.isfile(hidra_file_path):
@@ -188,21 +169,23 @@ def _compile_tiegcm(options, debug, coupling = False, hidra = False):
     #define NRES_GRID {nres_grid}
     """)
 
-    defs_path = 'defs.h'
+    # staged in execdir (not the cwd): a build directory holds nothing but exec/ and the executable
+    execdir_defs_path = os.path.join(execdir, 'defs.h')
+    defs_path = execdir_defs_path + '.new'
     with open(defs_path, 'w') as file:
         file.write(defs_content)
 
-    execdir_defs_path = os.path.join(execdir, 'defs.h')
     if os.path.isfile(execdir_defs_path):
         if not filecmp.cmp(defs_path, execdir_defs_path, shallow=False):
             print(f"Switching defs.h for model resolution {horires} x {vertres}")
             _gmake_clean(execdir)
-            shutil.copy(defs_path, execdir_defs_path)
+            os.replace(defs_path, execdir_defs_path)
         else:
             print(f"defs.h already set for model resolution {horires} x {vertres}")
+            os.remove(defs_path)
     else:
-        print(f"Copying {defs_path} to {execdir_defs_path} for resolution {horires} x {vertres}")
-        shutil.copy(defs_path, execdir_defs_path)
+        print(f"Writing {execdir_defs_path} for resolution {horires} x {vertres}")
+        os.replace(defs_path, execdir_defs_path)
 
 
     try:
@@ -224,7 +207,6 @@ DIRS          = . {srcdir}
 EXECNAME      = {model}
 NAMELIST      = {input}
 OUTPUT        = {output}
-COUPLING      = {str(coupling).upper()}
 HIDRA         = {str(hidra).upper()}
 DEBUG         = {str(debug).upper()}
 SVN_REVISION  = {svn_revision_stamp(tiegcm_git)}
@@ -237,7 +219,7 @@ SVN_REVISION  = {svn_revision_stamp(tiegcm_git)}
         sys.exit(1)
     dest = os.path.join(workdir, os.path.basename(model))
     if os.path.exists(dest) and os.path.samefile(model, dest):
-        print(f"Executable {model} is already in {workdir}")
+        print(f"Executable built: {model}")
     else:
         shutil.copy(model, workdir)
         print(f"Executable copied from {model} to {workdir}")

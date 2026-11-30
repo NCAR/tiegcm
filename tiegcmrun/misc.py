@@ -129,7 +129,46 @@ def valid_bench(value):
 # Magnetic grid resolution (deg) -> defs.h NRES_GRID.
 MRES_TO_NRES_GRID = {2.0: 5, 1.0: 6, 0.5: 7}
 
-MAKE_FRAGMENTS = {"derecho": "Make.intel_de", "aitken": "Make.intel_at", "linux": "Make.intel_linux"}
+CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config")
+
+
+_MACHINES = {}
+
+
+def machines_config():
+    """{name: entry} of config/machines.yaml (no host resolution; re-read when the file changes)."""
+    import yaml
+    path = os.path.join(CONFIG_DIR, "machines.yaml")
+    stamp = os.stat(path).st_mtime_ns
+    if _MACHINES.get("stamp") != stamp:
+        with open(path, encoding="utf-8") as f:
+            _MACHINES.update(stamp=stamp, machines=yaml.safe_load(f)["machines"])
+    return copy.deepcopy(_MACHINES["machines"])
+
+
+def no_scheduler(machine):
+    """True for a machines.yaml machine without a batch scheduler (scheduler: none): it gets a
+    run script instead of job scripts."""
+    m = machines_config().get(str(machine))
+    return isinstance(m, dict) and m.get("scheduler", "none") == "none"
+
+
+def machine_option(machine, key, default=None):
+    """machines.<machine>.<key> of config/machines.yaml, or `default`."""
+    m = machines_config().get(str(machine)) or {}
+    return m.get(key, default)
+
+
+def grt_status(machine):
+    """machines.<machine>.stacks.grt.status: 'verified' or 'experimental' (the default)."""
+    stack = ((machine_option(machine, "stacks") or {}).get("grt") or {})
+    return "verified" if str(stack.get("status", "")).strip().lower() == "verified" else "experimental"
+
+
+def make_fragments():
+    """{machine: scripts/Make.* fragment} of every machines.yaml entry with a make_fragment."""
+    return {name: m["make_fragment"] for name, m in machines_config().items()
+            if isinstance(m, dict) and m.get("make_fragment")}
 
 
 def mres_to_nres_grid(mres):
@@ -147,9 +186,54 @@ def in_execdir(execdir, exe):
     return os.path.join(execdir, exe)
 
 
+# One TIE-GCM build per horizontal resolution: every build couples with MAGE when engage launches it
+# (the model decides at run time), so only the compiled-in grid tells executables apart.
+def build_dir(modeldir, horires):
+    """<modeldir>/tiegcm_<res>, the build directory of one horizontal resolution (tiegcm_2.5, ...)."""
+    return os.path.join(modeldir, f"tiegcm_{float(horires):g}")
+
+
+def build_exe(modeldir, horires):
+    """The executable of a resolution's build: <modeldir>/tiegcm_<res>/tiegcm.exe."""
+    return os.path.join(build_dir(modeldir, horires), "tiegcm.exe")
+
+
+def exe_link(horires):
+    """The run directory's link to a resolution's build under engage: tiegcm_<res>.exe."""
+    return f"tiegcm_{float(horires):g}.exe"
+
+
+def missing_exe_message(exe, horires, engage=False):
+    """The warning for a run whose executable does not exist yet (engage: the prompt's re-ask text)."""
+    try:
+        res = f"{float(horires):g}"
+    except (TypeError, ValueError):
+        res = str(horires)
+    return (f"{exe} not found — the model must be compiled before it runs: run 'tiegcmrun.py -oc' "
+            f"and answer Horizontal Resolution {res} (builds $TIEGCMHOME/tiegcm_{res}/tiegcm.exe), "
+            + (f"or give the path of a {res} deg build." if engage else
+               "then set model.data.modelexe to that file; or re-run this command with "
+               "--compile/-c, which builds the executable this run names."))
+
+
+def engage_exe_refusal(exe, key, coupled, horires, zitop=None):
+    """Why exe cannot be engage's TIE-GCM executable model.data.<key> at horires, or None.
+
+    coupled: the coupled jobs launch it. Missing, not ELF, an older standalone build as the coupled
+    executable and a build for another grid are refused (the prompts re-ask, a replay refuses)."""
+    if exe in (None, "") or is_unset(exe):
+        return f"model.data.{key}: an executable is required under engage"
+    if not os.path.isfile(exe):
+        return f"model.data.{key}: {missing_exe_message(exe, horires, engage=True)}"
+    vertres, _, nres_grid, _ = resolution_solver(horires)
+    not_elf, problems = exe_problems(exe_identity(exe, zitop), f"model.data.{key}", coupled,
+                                     horires, vertres, nres_grid, zitop)
+    return "; ".join(([not_elf] if not_elf else []) + problems) or None
+
+
 def default_make_file(modeldir, hpc_system):
     """<modeldir>/scripts/Make.* for hpc_system, or None."""
-    frag = MAKE_FRAGMENTS.get(str(hpc_system).strip().lower())
+    frag = make_fragments().get(str(hpc_system).strip().lower())
     return os.path.join(modeldir, "scripts", frag) if frag else None
 
 
@@ -286,12 +370,6 @@ def ntask_error(ntask, horires, nres_grid=None, where="job.nprocs"):
             f"Nearest task counts it accepts: {near} (select * mpiprocs).")
 
 
-# The aitken (NAS) node models: :model= tag -> (cores per node, default MPI ranks per node).
-AITKEN_NODE_MODELS = {"mil_ait": (128, 128), "rom_ait": (128, 128), "cas_ait": (40, 36),
-                      "bro": (28, 24), "has": (24, 24), "ivy": (20, 18), "san": (16, 12),
-                      "sky_ele": (40, 36), "bro_ele": (28, 24)}
-
-
 def _feasible_layout(select, mpiprocs, horires, nres_grid):
     """The largest (select, mpiprocs) not above the given one whose product TIE-GCM accepts."""
     for nodes in range(int(select), 0, -1):
@@ -308,20 +386,26 @@ def select_resource_defaults(options, option_descriptions, queue_sized=True):
     horires = spec["horires"]
     nres_grid = spec.get("nres_grid")
     hpc_platform = options["simulation"]["hpc_system"]
-    if hpc_platform == "derecho":
-        select_default, ncpus_default, mpiprocs_default = 3, 128, 96
-    elif hpc_platform == "aitken":
+    m = machines_config().get(str(hpc_platform))
+    if not isinstance(m, dict):
+        raise ValueError(f"simulation.hpc_system {hpc_platform!r} is not a machine of config/machines.yaml.")
+    node = {}
+    if m.get("node_types"):
+        # the job's node model (PBS :model=) picks the node type; unset: the run's / machine's default
+        by_model = {nt.get("model"): nt for nt in m["node_types"].values() if isinstance(nt, dict)}
         model = ((options.get("job") or {}).get("resource") or {}).get("model")
-        if model not in AITKEN_NODE_MODELS:
-            raise ValueError(f"job.resource.model {model!r} is not an aitken node model "
-                             f"({', '.join(AITKEN_NODE_MODELS)}).")
-        ncpus_default, mpiprocs_default = AITKEN_NODE_MODELS[model]
-        select_default = 1
-    else:
-        from jobgen import JobGen
-        cores = int(JobGen(os.path.join(os.path.dirname(os.path.abspath(__file__)), "config"),
-                           machine=hpc_platform).m["cores_per_node"])
-        select_default, ncpus_default, mpiprocs_default = 3, cores, min(96, cores)
+        if not is_unset(model):
+            if model not in by_model:
+                raise ValueError(f"job.resource.model {model!r} is not a node model of {hpc_platform} "
+                                 f"in config/machines.yaml ({', '.join(str(k) for k in by_model)}).")
+            node = by_model[model]
+        else:
+            name = options["simulation"].get("node_type") or m.get("node_type_default")
+            node = m["node_types"].get(name) or next(iter(m["node_types"].values()))
+    cores = int(node.get("cores_per_node", m["cores_per_node"]))
+    pe = m.get("tiegcm_pe_default") or {}
+    select_default, ncpus_default = int(pe.get("select", 3)), cores
+    mpiprocs_default = int(node.get("mpiprocs_default") or min(int(pe.get("mpiprocs", 96)), cores))
     queue = (options.get("job") or {}).get("queue")
     if queue_sized and not is_unset(queue):
         from output_solver import queue_limits
@@ -660,6 +744,33 @@ def file_covers(file_path, start_time, stop_time):
         return d.year * 1000 + d.timetuple().tm_yday
     return beg <= yd(start_time) and end >= yd(stop_time)
 
+# absolute paths of the GPI / IMF files this process generated: their names carry the data's real
+# range, which may stop short of the run when the indices lag real time; the generation site already
+# warned, so the cover check passes them
+GENERATED_FORCING_FILES = set()
+
+def forcing_cover_problem(key, value, start_time, stop_time, fix=None):
+    """Why a dated GPI/IMF file name (<prefix>_<YYYYDDD>-<YYYYDDD>.nc) does not cover
+    [start_time, stop_time], or None: unset, 'gen', $-values, undated names and files this run
+    generated (GENERATED_FORCING_FILES) pass.
+
+    fix: the text after the colon (default: the prompts' wording)."""
+    if not _path_value(value):
+        return None
+    if os.path.abspath(str(value)) in GENERATED_FORCING_FILES:
+        return None
+    bounds = _file_yearday_bounds(str(value))
+    if bounds is None:
+        return None
+    try:
+        if file_covers(str(value), start_time, stop_time):
+            return None
+    except (ValueError, TypeError):
+        return None                     # dates not parseable yet (TUI mid-edit)
+    return (f"{key} {os.path.basename(str(value))} covers {bounds[0]}..{bounds[1]}, not this run "
+            f"({start_time}..{stop_time}): "
+            + (fix or "enter 'gen' to generate a file for these dates, or a file that covers them."))
+
 def benchmark_window(bench_inp):
     """(start_time, stop_time) ISO strings of a benchmarks.json 'inp' block."""
     year = int(bench_inp["START_YEAR"])
@@ -696,16 +807,22 @@ def resolve_benchmark_file(field, benchmark, bench_inp, path):
                 f"{start}..{stop}.")
     return found
 
-def _import_gcmprocpy(kind):
+def gcmprocpy_problem(kind):
+    """Why a 'gen' GPI / IMF file cannot be generated in this environment, or None."""
     try:
-        import gcmprocpy
-        return gcmprocpy
+        import gcmprocpy  # noqa: F401
+        return None
     except ImportError as e:
-        raise RuntimeError(
-            f"{kind} generation needs the 'gcmprocpy' package (>=1.5) in the active "
-            f"environment. Install it (pip install gcmprocpy) or run tiegcmrun from a "
-            f"conda env that has it."
-        ) from e
+        return (f"{kind} generation needs the 'gcmprocpy' package (>=1.5) in the active environment "
+                f"(import failed: {e}). Install it (pip install gcmprocpy) or run tiegcmrun from a "
+                f"conda env that has it.")
+
+def _import_gcmprocpy(kind):
+    problem = gcmprocpy_problem(kind)
+    if problem:
+        raise RuntimeError(problem)
+    import gcmprocpy
+    return gcmprocpy
 
 def generate_gpi_file(start_time, stop_time, output_dir, verbose=True):
     """Write a GPI file for the window into output_dir and return its path.
@@ -720,6 +837,7 @@ def generate_gpi_file(start_time, stop_time, output_dir, verbose=True):
     ds = gcmprocpy.generate_gpi(start=start, end=stop, window=27, centered=False, verbose=verbose)
     path = gcmprocpy.save_gpi(ds, output_dir=output_dir)
     print(f"Generated GPI file: {path}")
+    GENERATED_FORCING_FILES.add(os.path.abspath(str(path)))
     return path
 
 def generate_imf_file(start_time, stop_time, output_dir, verbose=True):
@@ -733,6 +851,7 @@ def generate_imf_file(start_time, stop_time, output_dir, verbose=True):
     ds = gcmprocpy.generate_imf(start=start, end=stop, verbose=verbose)
     path = gcmprocpy.save_imf(ds, output_dir=output_dir)
     print(f"Generated IMF file: {path}")
+    GENERATED_FORCING_FILES.add(os.path.abspath(str(path)))
     return path
 
 def generate_pending(inp, workdir):
@@ -746,7 +865,7 @@ def generate_pending(inp, workdir):
         try:
             inp[key] = gen(start, stop, workdir)
         except Exception as e:
-            raise RuntimeError(f"{key}: generation failed: {e}. Provide a file path instead, or run "
+            raise RuntimeError(f"{key}: generation failed: {str(e).rstrip('.')}. Provide a file path instead, or run "
                                f"from an environment that has gcmprocpy (pip install gcmprocpy).") from e
         print(f"==> {key}: generated {inp[key]}")
         if not file_covers(inp[key], start, stop):
@@ -782,8 +901,10 @@ def seconds_to_dhms(seconds):
 def dhms_to_seconds(dhms):
     return dhms[0]*86400 + dhms[1]*3600 + dhms[2]*60 + dhms[3]
 
-# An executable's grid is read from the nm -S sizes of the params_module arrays (8-byte reals);
-# a coupled (-DGAMERA) build has mage_oneway_mp_* symbols.
+# An executable's grid is read from the nm -S sizes of the params_module arrays (8-byte reals).
+# Only a build of the model before 400c6af (automatic MAGE coupling detection) can lack the
+# mage_oneway_mp_* symbols: a -DGAMERA build had them, a standalone build did not. Since then
+# every build has them and couples only when voltron is in the job.
 ELF_MAGIC = b"\x7fELF"
 TIEGCM_ZIBOT = -7.0
 TIEGCM_ZITOP = 7.0
@@ -893,15 +1014,12 @@ def exe_problems(identity, role, coupled, horires, vertres, nres_grid, zitop=Non
                 f"{_first_line(path)!r}): the job could not launch it as TIE-GCM"), []
     problems = []
     syms = identity.get("mage_oneway_syms")
-    if syms is not None:
-        if coupled and not syms:
-            problems.append(f"{role} {path} is a standalone build (no mage_oneway_mp_* symbols; built "
-                            f"without --coupling): as the coupled TIE-GCM it never exchanges with "
-                            f"voltron, which then waits until the job's walltime")
-        elif not coupled and syms:
-            problems.append(f"{role} {path} is a coupled build ({syms} mage_oneway_mp_* symbols; "
-                            f"built with --coupling): as a standalone TIE-GCM it waits for a voltron "
-                            f"that is not there")
+    # a build with the symbols runs standalone or coupled (decided at run time); one without them
+    # predates that and cannot couple
+    if syms is not None and coupled and not syms:
+        problems.append(f"{role} {path} is a standalone build of an older model (no mage_oneway_mp_* "
+                        f"symbols): as the coupled TIE-GCM it never exchanges with voltron, which "
+                        f"then waits until the job's walltime")
     def want(fn):
         try:
             return fn()
@@ -916,15 +1034,23 @@ def exe_problems(identity, role, coupled, horires, vertres, nres_grid, zitop=Non
         got.append(f"horires {identity['horires']:g} deg (nlon {identity['nlon']}), the run needs "
                    f"{float(horires):g} deg (nlon {want_nlon})")
     if want_nlevp1 and identity.get("nlevp1") and identity["nlevp1"] != want_nlevp1:
-        got.append(f"vertres {identity['vertres']:g} (nlevp1 {identity['nlevp1']}), the run needs "
-                   f"{float(vertres):g} (nlevp1 {want_nlevp1})")
+        text = (f"vertres {identity['vertres']:g} (nlevp1 {identity['nlevp1']}), the run needs "
+                f"{float(vertres):g} (nlevp1 {want_nlevp1})")
+        if zitop not in (None, "", "None") and ztop is not None and ztop != TIEGCM_ZITOP:
+            # a zitop other than the build's shows up as a vertres mismatch: name the zitop that fits
+            text += (f" for zitop {ztop:g}; at vertres {float(vertres):g} this build's nlevp1 "
+                     f"{identity['nlevp1']} is zitop "
+                     f"{TIEGCM_ZIBOT + (identity['nlevp1'] - 1) * float(vertres):g}: set "
+                     f"model.specification.zitop to that, or rebuild")
+        got.append(text)
     if want_nmlat and identity.get("nmlat") and identity["nmlat"] != want_nmlat:
         got.append(f"nres_grid {identity['nres_grid']} (nmlat {identity['nmlat']}), the run needs "
                    f"{int(float(nres_grid))} (nmlat {want_nmlat})")
     if got:
         problems.append(f"{role} {path} was built for " + "; ".join(got)
                         + " - the model stops when its start-up history is on another grid; "
-                          "rebuild it for this grid (--compile / --onlycompile)")
+                          f"rebuild it for this grid: tiegcmrun.py -oc, Horizontal Resolution "
+                          f"{want(lambda: f'{float(horires):g}') or horires}")
     return None, problems
 
 
@@ -1044,11 +1170,19 @@ def resolve_json_paths(options, json_dir):
         for key in RUN_DIR_KEYS + RUN_FILE_KEYS:
             if key in data:
                 data[key] = fix(data[key])
+
+    def fix_data_file(p):
+        # a bare data file name not beside the JSON is left for coerce to look up under $TIEGCMDATA,
+        # as at the prompt
+        cand = fix(p)
+        if cand is not p and os.sep not in p.strip() and not os.path.exists(cand):
+            return p
+        return cand
     inp = options.get("inp")
     if isinstance(inp, dict):
         for key in INP_FILE_KEYS:
             if key in inp:
-                inp[key] = fix(inp[key])
+                inp[key] = fix_data_file(inp[key])
     return options
 
 

@@ -12,16 +12,18 @@ from datetime import datetime, timedelta
 
 from misc import (seconds_to_dhms, resolution_solver, mres_to_nres_grid, find_file, select_resource_defaults,
                   get_mtime, select_source_defaults, segment_time, gswm_allowed, ntask_error, json_paths,
-                  tiegcm_env, is_unset, GSWM_PATTERNS)
+                  tiegcm_env, is_unset, GSWM_PATTERNS, exe_link, build_exe, machine_option,
+                  grt_status, coerce)
 from output_solver import (segment_jobs, write_segment_jobs, segment_plan, coupled_handoff_regrids, CONFIG_DIR,
                            job_resource_problems, apply_system_config)
 from interpolation import interpic
 from namelist_solver import (cadence_problems, inp_pri_date, nc_wrhist_mtime, parse_segment, parse_run_datetime, resolve_source_start,
                              lbc_other_set)
-from replay_solver import (fill_engage_omitted, secflds_replay, machine_hint, names_hint, validate_options,
-                           ensure_sections)
+from replay_solver import (fill_engage_omitted, secflds_replay, machine_hint, settle_machine_job, names_hint, validate_options,
+                           ensure_sections, host_resolved_files_warning)
 from jobgen import JobGen
 
+RED = '\033[31m'
 YELLOW = '\033[33m'
 RESET = '\033[0m'
 
@@ -67,11 +69,11 @@ def engage_parser(engage_parameters):
     account_name = o.get('account_name')
     # machines without a scheduler have no queue / walltime
     queue = o.get('queue')
-    if hpc_system == "derecho":
-        job_priority = o['job_priority']
-    elif hpc_system == 'aitken':
-        group_list = o['group_list']
-        node_type = engage_node_model(hpc_system, engage_parameters["simulation"].get("node_type"))
+    # the optional job fields the machine asks (config/machines.yaml job_prompt_extra)
+    extra = machine_option(hpc_system, "job_prompt_extra") or []
+    pbs_extra = {key: o[key] for key in ("job_priority", "group_list") if key in extra}
+    if "model" in extra:
+        pbs_extra["model"] = engage_node_model(hpc_system, engage_parameters["simulation"].get("node_type"))
     walltime = o.get('walltime')
     run_directory = o.get('run_directory')
 
@@ -105,19 +107,15 @@ def engage_parser(engage_parameters):
     eo['parentdir'] = root_directory
 
     eo['project_code'] = account_name
-    if hpc_system == 'aitken':
-        eo['group_list'] = group_list
-    else:
-        eo['group_list'] = None
+    eo['group_list'] = pbs_extra.get('group_list')
     eo['queue'] = queue
     
     eo['walltime'] = walltime
     eo['conda_env'] = conda_env
     
-    if hpc_system == "derecho":
-        eo['job_priority'] = job_priority
-    elif hpc_system == 'aitken':
-        eo['model'] = node_type
+    for key in ('job_priority', 'model'):
+        if key in pbs_extra:
+            eo[key] = pbs_extra[key]
     
     eo["coupled_defaults"] = coupled_inp_defaults({}, horires_standalone)
     eo['skip']= ['group_list','job_name','hpc_system','horires','parentdir','vertres', 'mres', 'input_file', 'LABEL','start_time','stop_time','secondary_start_time','secondary_stop_time','segment' ,'SOURCE_START','PRIHIST','MXHIST_PRIM','SECHIST','MXHIST_SECH','project_code','queue','job_priority','model','walltime','ONEWAY']
@@ -183,6 +181,21 @@ def engage_node_model(hpc_system, node_type=None):
 COUPLED_HISTORY_KEYS = ("inp.PRIHIST", "inp.MXHIST_PRIM", "inp.SECHIST", "inp.MXHIST_SECH")
 
 
+def source_mtimes(inp, option_descriptions):
+    """The history times of inp.SOURCE, which is checked first (written back resolved): one ValueError
+    line for a SOURCE that is missing, a directory or not a history file; a bare name is looked up
+    under $TIEGCMDATA, as at the prompt."""
+    try:
+        inp["SOURCE"] = coerce("inp.SOURCE", inp["SOURCE"], option_descriptions["inp"]["SOURCE"])
+    except ValueError as e:
+        raise ValueError(f"{RED}{e}{RESET}") from None
+    try:
+        return get_mtime(inp["SOURCE"])
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as e:
+        raise ValueError(f"{RED}inp.SOURCE = {inp.get('SOURCE')!r} cannot be read as a TIE-GCM history "
+                         f"file ({e}){RESET}") from None
+
+
 def engage_options_updater(options, engage_options, option_descriptions):
     """Apply engage-owned values to a replayed TIE-GCM options JSON (engage -to) and fill omitted
     keys; returns the options."""
@@ -203,17 +216,17 @@ def engage_options_updater(options, engage_options, option_descriptions):
     o["execdir"] = o["parentdir"]
     o["workdir"] = o["parentdir"]
     o["histdir"] = o["parentdir"]
+    replay_exes(o, engage_options)
     if isinstance(o.get("log_file"), str) and o["log_file"].strip() not in ("", "None", "none", "null"):
         o["log_file"] = os.path.join(o["parentdir"], os.path.basename(o["log_file"]))
     o = options["model"]["specification"]
     o["horires"] = engage_options["horires"]
+    # the whole grid follows the GAMERA grid: a kept vertres/mres would label and exe-check the
+    # spin-up at a grid other than the one its SOURCE is interpolated to
     vertres, mres, nres_grid, STEP = resolution_solver(o["horires"])
-    if o.get("vertres") is None:
-        o["vertres"] = vertres
-    if o.get("mres") is None:
-        o["mres"] = mres
-    if o.get("nres_grid") is None:
-        o["nres_grid"] = mres_to_nres_grid(o["mres"])
+    o["vertres"] = vertres
+    o["mres"] = mres
+    o["nres_grid"] = mres_to_nres_grid(mres)
     fill_engage_omitted(options, option_descriptions, engage_options["skip"], engage_options)
     apply_coupled_defaults(options["inp"], engage_options["horires"],
                            engage_options.get("coupled_unset", ()))
@@ -244,9 +257,11 @@ def engage_options_updater(options, engage_options, option_descriptions):
     if o.get("SOURCE") is None:
         print("No SOURCE file specified, creating a new one.")
         o["SOURCE"] = select_source_defaults(copy.deepcopy(options), option_descriptions)
+    mtimes = source_mtimes(o, option_descriptions)
     try:
         o["SOURCE_START"], note = resolve_source_start(
-            o["SOURCE"], o.get("SOURCE_START"), get_mtime(options["inp"]["SOURCE"]))
+            o["SOURCE"], o.get("SOURCE_START"), mtimes,
+            pristart=inp_pri_date(o["start_time"], o["stop_time"])[2])
     except ValueError as e:
         raise ValueError(f"\033[31m{e}{RESET}") from None
     if note:
@@ -254,23 +269,31 @@ def engage_options_updater(options, engage_options, option_descriptions):
     START_YEAR, START_DAY, PRISTART, PRISTOP = inp_pri_date(o["start_time"], o["stop_time"])
     o["START_YEAR"] = START_YEAR
     o["START_DAY"] = START_DAY
-    o = options.setdefault("job", {})
+    if options.get("job") is None:
+        options["job"] = {}
+    o = options["job"]
     hpc_platform = options["simulation"]["hpc_system"]
     for key in ("queue", "walltime", "job_priority", "group_list"):
         if key in option_descriptions["job"].get(hpc_platform, {"queue": 1, "walltime": 1}):
             if engage_options.get(key) is not None:
                 o[key] = engage_options[key]
-    on = options["job"].setdefault("resource", {})
-    if hpc_platform == "aitken":
+    # the -to job block's fields of another machine are dropped with a NOTE, as with -o
+    settle_machine_job(options, option_descriptions)
+    if options["job"].get("resource") is None:
+        options["job"]["resource"] = {}
+    on = options["job"]["resource"]
+    od_job = option_descriptions["job"].get(hpc_platform, {})
+    if "model" in (od_job.get("resource") or {}):
         on["model"] = engage_options["model"]
     select_default, ncpus_default, mpiprocs_default = select_resource_defaults(options, option_descriptions)
     for key, value in (("select", select_default), ("ncpus", ncpus_default), ("mpiprocs", mpiprocs_default)):
         if on.get(key) is None:
             on[key] = value
-    if hpc_platform == "aitken":
-        for key in ("local_modules", "other_job"):
-            if options["job"].get(key) is None:
-                options["job"][key] = option_descriptions["job"]["aitken"][key]["default"]
+    # the machine's job lines (local library prefix, MPI settings) when the JSON has none
+    for key in ("local_modules", "other_job"):
+        default = (od_job.get(key) or {}).get("default")
+        if options["job"].get(key) is None and not is_unset(default):
+            options["job"][key] = default
     o["nprocs"] = int(on["select"]) * int(on["mpiprocs"])
     if "project_code" in option_descriptions["job"].get(hpc_platform, {}):
         o["project_code"] = engage_options["project_code"]
@@ -285,7 +308,9 @@ def engage_options_updater(options, engage_options, option_descriptions):
 
 # TIE-GCM options set by engage in a coupled run.
 ENGAGE_OWNED_KEYS = (("simulation", "job_name"), ("simulation", "hpc_system"),
-                     ("model", "specification", "horires"), ("inp", "ONEWAY"),
+                     ("model", "specification", "horires"), ("model", "specification", "vertres"),
+                     ("model", "specification", "mres"), ("model", "specification", "nres_grid"),
+                     ("inp", "ONEWAY"),
                      ("inp", "start_time"), ("inp", "stop_time"),
                      ("inp", "secondary_start_time"), ("inp", "secondary_stop_time"), ("inp", "segment"),
                      ("job", "queue"), ("job", "walltime"), ("job", "job_priority"), ("job", "group_list"),
@@ -313,6 +338,94 @@ def note_engage_owned(saved, options):
               f"(change them in the engage options): "
               + ", ".join(f"{name} {old!r} -> {new!r}" for name, old, new in changed) + f".{RESET}")
     return [name for name, _, _ in changed]
+
+
+def engage_exe_prompt(spin, cpl, key):
+    """The engage prompt of model.data.<key>: 'TIE-GCM executable, 2.5 deg (spin-up and coupled)'."""
+    if key == "coupled_modelexe":
+        return f"TIE-GCM executable, {float(cpl):g} deg (coupled)"
+    return (f"TIE-GCM executable, {float(spin):g} deg "
+            f"({'spin-up and coupled' if float(spin) == float(cpl) else 'spin-up'})")
+
+
+def engage_exes(engage):
+    """[(key, horires, coupled)] of the TIE-GCM executables a coupled run asks: D one (both roles)."""
+    spin, cpl = float(engage["horires"]), float(engage["horires_coupled"])
+    if spin == cpl:
+        return [("modelexe", spin, True)]
+    return [("modelexe", spin, False), ("coupled_modelexe", cpl, True)]
+
+
+def replay_exes(data, engage):
+    """Fill or repair model.data.modelexe / coupled_modelexe of an engage -to replay (in place).
+
+    Omitted keys get the default builds $TIEGCMHOME/tiegcm_<res>/tiegcm.exe. A recorded path that is
+    this run directory's own link tiegcm_<res>.exe (an engage JSON saved before tiegcmrun owned the
+    executables records the link, not the build) is replaced by the default build, with one NOTE:
+    tiegcmrun never links a link to itself. Any other recorded path is kept (checked later). A D run
+    has one executable: a recorded coupled_modelexe runs both roles (NOTE when modelexe differs)."""
+    own = {os.path.normpath(os.path.join(engage["parentdir"], exe_link(h)))
+           for h in (engage["horires"], engage["horires_coupled"])}
+    home = tiegcm_env("TIEGCMHOME")
+    spin, cpl = float(engage["horires"]), float(engage["horires_coupled"])
+    kept, replaced = {}, []
+    for key in ("modelexe", "coupled_modelexe"):
+        value = data.get(key)
+        if is_unset(value):
+            continue
+        if os.path.normpath(os.path.join(engage["parentdir"], str(value))) in own:
+            replaced.append(key)
+        else:
+            kept[key] = value
+    notes = []
+    if spin == cpl:
+        chosen = kept.get("coupled_modelexe") or kept.get("modelexe") or build_exe(home, spin)
+        if len(kept) == 2 and os.path.normpath(str(kept["modelexe"])) != os.path.normpath(str(chosen)):
+            notes.append(f"NOTE: a GAMERA D run has one TIE-GCM executable (spin-up and coupled): "
+                         f"model.data.coupled_modelexe {chosen} runs both, model.data.modelexe "
+                         f"{kept['modelexe']} is not used.")
+        values = {"modelexe": chosen, "coupled_modelexe": chosen}
+    else:
+        values = {key: kept.get(key) or build_exe(home, h) for key, h in (("modelexe", spin),
+                                                                          ("coupled_modelexe", cpl))}
+    if replaced:
+        notes.insert(0, "NOTE: the -to JSON records the run directory's own TIE-GCM links, not builds; using "
+                        "the default builds: " + ", ".join(f"model.data.{key} ./{os.path.basename(str(data[key]))}"
+                                                           f" -> {values[key]}" for key in replaced) + ".")
+    data.update(values)
+    for note in notes:
+        print(f"{YELLOW}{note}{RESET}")
+    return replaced
+
+
+def link_exes(options, engage):
+    """Symlink <run dir>/tiegcm_<res>.exe to each chosen executable (absolute target; relative when the
+    executable is inside the run directory), one per distinct resolution; an existing symlink is replaced, a
+    regular file is left with a WARNING.
+    Prints the 'TIE-GCM executables:' line of the links made and returns {horires: link path}."""
+    data = options["model"]["data"]
+    same = float(engage["horires"]) == float(engage["horires_coupled"])
+    links, made = {}, []
+    for key, horires, _ in engage_exes(engage):
+        exe = os.path.abspath(data[key])
+        link = os.path.join(engage["parentdir"], exe_link(horires))
+        links[horires] = link
+        if os.path.normpath(link) == os.path.normpath(exe):
+            continue                          # never a link to itself
+        if os.path.islink(link):
+            os.remove(link)
+        elif os.path.exists(link):
+            print(f"WARNING: {link} is a regular file; left in place (engage would have linked {exe})")
+            continue
+        # absolute target, except for an executable inside the run directory (kept relocatable)
+        run_dir = os.path.abspath(engage["parentdir"])
+        inside = os.path.commonpath([exe, run_dir]) == run_dir
+        os.symlink(os.path.relpath(exe, run_dir) if inside else exe, link)
+        role = "spin-up and coupled" if same else ("spin-up" if key == "modelexe" else "coupled")
+        made.append(f"./{exe_link(horires)} -> {exe} ({role})")
+    if made:
+        print("TIE-GCM executables: " + ", ".join(made))
+    return links
 
 
 def get_engage_start_time(datetime_str, seconds):
@@ -386,11 +499,9 @@ def _spinup_sechist(start_time, stop_time, preferred_sec_s, step_s):
     return sec
 
 
-VERIFIED_COUPLED_MACHINES = ("derecho", "aitken")
-
-
 def experimental_machine_warning(hpc_system):
-    if hpc_system in VERIFIED_COUPLED_MACHINES:
+    """The warning for a machine whose config/machines.yaml stacks.grt.status is not verified."""
+    if grt_status(hpc_system) == "verified":
         return None
     return (f"WARNING: a coupled (engage GRT) TIE-GCM run on {hpc_system} is EXPERIMENTAL: it has never "
             f"run there, and the job scripts (from config/machines.yaml) are unchecked on that machine.")
@@ -410,13 +521,41 @@ def ensure_job_block(options, option_descriptions, engage):
     return options
 
 
+# Keys the saved tiegcmrun_parameters.json leaves out: engage derives them again on every replay (per
+# segment, or from the run directory and the machine), so the -to and --prefill paths save the same file.
+REPLAY_DERIVED_INP = ("PRIHIST", "MXHIST_PRIM", "OUTPUT", "SECHIST", "MXHIST_SECH", "PRISTART", "PRISTOP",
+                      "SECSTART", "SECSTOP", "SECOUT")
+REPLAY_DERIVED_DATA = ("make", "utildir", "log_file", "input_file")
+REPLAY_SECTIONS = ("simulation", "model", "inp", "job")
+
+
+def replay_options_for_json(options):
+    """The options to save in tiegcmrun_parameters.json for an engage -to replay: a copy without the
+    derived keys, its sections in the order simulation, model, inp, job, then any others."""
+    out = copy.deepcopy(options)
+    inp = out.get("inp")
+    if isinstance(inp, dict):
+        for key in REPLAY_DERIVED_INP:
+            inp.pop(key, None)
+    model = out.get("model")
+    if isinstance(model, dict):
+        if isinstance(model.get("data"), dict):
+            for key in REPLAY_DERIVED_DATA:
+                model["data"].pop(key, None)
+        if isinstance(model.get("specification"), dict):
+            model["specification"].pop("segmentation", None)
+    ordered = {k: out[k] for k in REPLAY_SECTIONS if k in out}
+    ordered.update((k, v) for k, v in out.items() if k not in ordered)
+    return ordered
+
+
 class CoupledOptions(dict):
     """The coupled TIE-GCM options; .replay_options holds the input options to save for a -to
     replay (saving the coupled ones would make the replay regrid its own product)."""
     replay_options = None
 
 
-def engage_run(options, debug, coupling, engage):
+def engage_run(options, debug, engage):
     """Write the TIE-GCM spin-up jobs and coupled namelists. Returns (CoupledOptions, spin-up
     .pbs files, coupled .inp files), paths relative to the run directory."""
     with open(OPTION_DESCRIPTIONS_FILE, "r", encoding="utf-8") as f:
@@ -432,9 +571,18 @@ def engage_run(options, debug, coupling, engage):
     warning = experimental_machine_warning(options["simulation"]["hpc_system"])
     if warning:
         print(f"{YELLOW}{warning}{RESET}")
+    warning = host_resolved_files_warning(options)
+    if warning:
+        print(f"{YELLOW}{warning}{RESET}")
     ensure_job_block(options, option_descriptions, engage)
     options_standalone = copy.deepcopy(options)
     options_coupling = copy.deepcopy(options)
+    # the jobs run the run directory's links tiegcm_<res>.exe (made by link_exes when the files are
+    # written); the replay JSON keeps the chosen executables
+    links = {float(h): os.path.join(engage["parentdir"], exe_link(h))
+             for h in (engage["horires"], engage["horires_coupled"])}
+    options_standalone["model"]["data"]["modelexe"] = links[float(engage["horires"])]
+    options_coupling["model"]["data"]["coupled_modelexe"] = links[float(engage["horires_coupled"])]
     options_standalone["simulation"]["job_name"] = f'{engage["job_name"]}-tiegcm-standalone'
     options_standalone["inp"]["stop_time"] = engage["coupled_start_time"]
     if float(engage['horires']) <= 2.5:
@@ -522,9 +670,10 @@ def engage_run(options, debug, coupling, engage):
     interpic (in_prim,float(horires_standalone),float(vertres_standalone),float(options_standalone['model']['specification']['zitop']),out_prim)
     standalone_inp_files,standalone_pbs_files, standalone_log_files,pristart_times, pristop_times, standalone_last_prim=write_segment_jobs(standalone_planned, options_standalone["simulation"]["job_name"])
     coupling_inp_files,coupling_pbs_files, coupling_log_files, pristart_times, pristop_times, _ = write_segment_jobs(coupling_planned, options_coupling["simulation"]["job_name"])
+    link_exes(options, engage)
 
     options_coupling = CoupledOptions(options_coupling)
-    options_coupling.replay_options = json_paths(options_replay, engage["parentdir"])
+    options_coupling.replay_options = json_paths(replay_options_for_json(options_replay), engage["parentdir"])
     run_relative = lambda p: os.path.relpath(p, engage["parentdir"]) if p else p      # noqa: E731
     return (options_coupling, [run_relative(p) for p in standalone_pbs_files],
             [run_relative(p) for p in coupling_inp_files])

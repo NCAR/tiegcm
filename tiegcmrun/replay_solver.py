@@ -12,7 +12,8 @@ import math
 from misc import (resolution_solver, mres_to_nres_grid, find_file, GSWM_PATTERNS, gswm_allowed,
                   he_coefs_pattern, unknown_other_input_keys, other_input_error, secflds_list,
                   get_mtime, select_resource_defaults, select_source_defaults, history_dir,
-                  default_make_file, MAKE_FRAGMENTS, tiegcm_env, coerce, is_unset)
+                  default_make_file, make_fragments, machines_config, no_scheduler, tiegcm_env, coerce, is_unset,
+                  forcing_cover_problem, INP_FILE_KEYS)
 from namelist_solver import (inp_pri_date, inp_prihist, inp_sechist, inp_mxhist, inp_pri_out,
                              inp_sec_out, inp_sec_date, parse_segment, forcing_missing,
                              forcing_conflicts, forcing_refusal, source_time_of_day_error,
@@ -38,6 +39,7 @@ REDERIVE_GROUPS = {
 _GENERATED_OUTPUT = [
     re.compile(r"^'(.+)/([^/]+)_prim_\d+\.nc','to','\1/\2_prim_\d+\.nc','by','1'$"),
     re.compile(r"^'(.+)/([^/]+)_temp_\d+\.nc' , '\1/\2_prim_\d+\.nc'$"),
+    re.compile(r"^'(.+)/([^/]+)_temp_\d+\.nc'$"),
 ]
 _GENERATED_SECOUT = [
     re.compile(r"^'(.+)/([^/]+)_sech_\d+\.nc','to','\1/\2_sech_\d+\.nc','by','1'$"),
@@ -84,6 +86,29 @@ def old_format_problem(options):
         return None
     return (f"the options JSON was written by an older tiegcmrun: {'; '.join(old)}. Remove "
             f"{'it' if len(old) == 1 else 'them'} from the JSON, or generate a new one.")
+
+
+def machine_keyed_job(options, hpc=None):
+    """Map a job block kept per machine (job.<machine>: {...} for machines of config/machines.yaml,
+    plus job._common) onto the one job block of hpc (default simulation.hpc_system), in place.
+
+    Returns the NOTE to print, or None when the job block is not keyed by machine."""
+    job = options.get("job") if isinstance(options, dict) else None
+    if not isinstance(job, dict):
+        return None
+    machines = machines_config()
+    keyed = [k for k, v in job.items() if k in machines and isinstance(v, dict)]
+    if not keyed:
+        return None
+    hpc = hpc or (options.get("simulation") or {}).get("hpc_system")
+    flat = {k: v for k, v in job.items() if k not in keyed and k != "_common"}
+    flat.update(job.get("_common") or {})
+    flat.update(job.get(hpc) or {} if hpc in keyed else {})
+    options["job"] = flat
+    sections = ", ".join(f"job.{k}" for k in keyed)
+    used = (f"job.{hpc} is the job block" if hpc in keyed else
+            f"none is for {hpc}: its job settings are derived from config/machines.yaml")
+    return f"NOTE: the options JSON keeps job settings per machine ({sections}); {used}."
 
 
 def parse_rederive(value):
@@ -285,13 +310,14 @@ def _fill_omitted(options, option_descriptions, segment, groups=(), account=None
         filled.append("model.data.parentdir")
     inp = options.get("inp")
     if isinstance(inp, dict) and inp:
-        window = (_set(inp.get("start_time")) and _set(inp.get("stop_time"))) \
-            or (_set(inp.get("PRISTART")) and _set(inp.get("PRISTOP")))
-    else:
-        window = _set(data.get("input_file"))
-    if not window:
-        raise ValueError(f"{RED}The options JSON has no value for inp.start_time, inp.stop_time: add "
-                         f"them to the JSON.{RESET}")
+        missing = [k for k in ("start_time", "stop_time") if not _set(inp.get(k))]
+        if missing and not (_set(inp.get("PRISTART")) and _set(inp.get("PRISTOP"))):
+            raise ValueError(f"{RED}The options JSON has no value for "
+                             f"{', '.join('inp.' + k for k in missing)} (or give inp.PRISTART and "
+                             f"inp.PRISTOP): add it to the JSON.{RESET}")
+    elif not _set(data.get("input_file")):
+        raise ValueError(f"{RED}The options JSON has no value for inp.start_time, inp.stop_time (or "
+                         f"model.data.input_file): add them to the JSON.{RESET}")
     hpc = sim["hpc_system"]
     vertres, mres, _, _ = resolution_solver(float(spec["horires"]))
     for key, value in (("vertres", vertres), ("mres", mres)):
@@ -305,7 +331,8 @@ def _fill_omitted(options, option_descriptions, segment, groups=(), account=None
         data["tgcmdata"] = machine_data_dir(hpc)
         if data["tgcmdata"] is None:
             data["tgcmdata"] = tiegcm_env("TIEGCMDATA")
-            _data_dir_note(hpc, data["tgcmdata"])
+            if hpc in _machines():
+                _data_dir_note(hpc, data["tgcmdata"])
         filled.append("model.data.tgcmdata")
     if "make" not in data and data.get("modeldir") and default_make_file(data["modeldir"], hpc):
         data["make"] = default_make_file(data["modeldir"], hpc)
@@ -324,11 +351,11 @@ def _fill_omitted(options, option_descriptions, segment, groups=(), account=None
     if "log_file" not in data and _set(data.get("workdir")):
         data["log_file"] = os.path.join(data["workdir"], f"{options['simulation']['job_name']}.out")
         filled.append("model.data.log_file")
-    if options.get("job") is None and hpc != "linux":
+    if options.get("job") is None and not no_scheduler(hpc):
         options["job"] = derive_job_block(options, option_descriptions, account)
         print(f"{YELLOW}NOTE: the options JSON has no job block: derived for {hpc} from "
               f"config/machines.yaml.{RESET}")
-    elif isinstance(options.get("job"), dict) and hpc != "linux":
+    elif isinstance(options.get("job"), dict) and not no_scheduler(hpc):
         filled += _fill_job_keys(options, option_descriptions)
     inp = options.get("inp")
     if not inp:
@@ -436,9 +463,7 @@ def names_hint(options, label_only=False):
 
 
 def _machines():
-    from output_solver import CONFIG_DIR
-    from jobgen import JobGen
-    return JobGen(CONFIG_DIR, machine="linux").machines
+    return machines_config()
 
 
 def _queue_names(machine, option_descriptions):
@@ -452,31 +477,47 @@ def _queue_names(machine, option_descriptions):
 
 
 def _machine_evidence(options, option_descriptions):
-    """Saved values that belong to a machine other than simulation.hpc_system."""
+    """Saved model.data values that belong to a machine other than simulation.hpc_system (the job
+    block's foreign queue and fields are settle_machine_job's)."""
     hpc = options["simulation"]["hpc_system"]
-    od_job = option_descriptions.get("job", {})
     machines = _machines()
     evidence = []
     data = options.get("model", {}).get("data", {})
     make = data.get("make")
-    if (_set(make) and os.path.basename(make) in MAKE_FRAGMENTS.values()
-            and os.path.basename(make) != MAKE_FRAGMENTS.get(hpc)):
+    fragments = make_fragments()
+    if (_set(make) and os.path.basename(make) in fragments.values()
+            and os.path.basename(make) != fragments.get(hpc)):
         evidence.append(f"model.data.make is {os.path.basename(make)}")
     tgcmdata = data.get("tgcmdata")
     other_data = {m.get("tgcmdata") for name, m in machines.items() if name != hpc and m.get("tgcmdata")}
     if _set(tgcmdata) and tgcmdata in other_data and tgcmdata != machines.get(hpc, {}).get("tgcmdata"):
         evidence.append("model.data.tgcmdata is another machine's")
-    job = options.get("job")
-    if isinstance(job, dict) and hpc in od_job:
-        mine = set(od_job[hpc]) | set(od_job.get("_common", {}))
-        others = set().union(*[set(s) for m, s in od_job.items() if m not in ("_common", hpc)])
-        foreign = sorted(k for k in job if k in others - mine)
-        if foreign:
-            evidence.append(f"job has {', '.join(foreign)}")
-        queues = _queue_names(hpc, option_descriptions)
-        if queues and _set(job.get("queue")) and job["queue"] not in queues:
-            evidence.append(f"job.queue {job['queue']!r} is not one of {hpc}'s queues")
     return evidence
+
+
+def settle_machine_job(options, option_descriptions):
+    """The replay's (-o, engage -to) machine check of a saved job block, in place: a job.queue that is not a queue
+    of simulation.hpc_system is refused (ValueError); job keys that are another machine's PBS fields
+    are dropped with one NOTE each. Returns the NOTEs printed."""
+    job = options.get("job")
+    hpc = (options.get("simulation") or {}).get("hpc_system")
+    if hpc is None:
+        hpc = option_descriptions.get("simulation", {}).get("hpc_system", {}).get("default")
+    od_job = option_descriptions.get("job", {})
+    if not isinstance(job, dict) or hpc not in od_job or no_scheduler(hpc):
+        return []
+    queues = _queue_names(hpc, option_descriptions)
+    if queues and _set(job.get("queue")) and job["queue"] not in queues:
+        raise ValueError(f"{RED}job.queue={job['queue']!r} is not a queue of {hpc} (config/machines.yaml "
+                         f"queues: {'|'.join(queues)}): set job.queue to one of them, or pass --rederive "
+                         f"job to take the machine's default.{RESET}")
+    mine = set(od_job[hpc]) | set(od_job.get("_common", {}))
+    others = set().union(*[set(v) for m, v in od_job.items() if m not in ("_common", hpc) and isinstance(v, dict)])
+    notes = []
+    for key in sorted(k for k in job if k in others - mine):
+        notes.append(f"NOTE: job.{key}={job.pop(key)!r} dropped: not a job field of {hpc} (config/machines.yaml).")
+        print(f"{YELLOW}{notes[-1]}{RESET}")
+    return notes
 
 
 def machine_hint(options, option_descriptions):
@@ -536,10 +577,17 @@ def secflds_replay(options, where="inp.SECFLDS"):
     """Check and normalise inp.SECFLDS in place (misc.secflds_list); ValueError for bad names."""
     inp = options.get("inp") or {}
     value = inp.get("SECFLDS")
+    if isinstance(value, (list, tuple)) and len(value) == 0:
+        raise ValueError(f"{where} = []: an empty list writes no SECFLDS; give at least one "
+                         f"secondary-history field (the valid names are in tiegcmrun/secflds_fields.json), "
+                         f"or delete the key for the default list")
     if value is None or value == [None]:
         return
     names, notes = secflds_list(value, options.get("model", {}).get("data", {}).get("modeldir"),
                                 where=where, short=True)
+    if isinstance(value, str) and names != [None]:
+        notes.insert(0, f"{value.strip()!r} split into {', '.join(names)}" if len(names) > 1
+                     else f"{value.strip()!r} read as the list {names}")
     if names != [None] and names != list(value):
         inp["SECFLDS"] = names
         print(f"{YELLOW}NOTE: {where} normalised: {'; '.join(dict.fromkeys(notes))}.{RESET}")
@@ -553,6 +601,17 @@ def _forcing_problems(inp):
         problems.append(forcing_refusal(missing, "the missing values in the inp section of the options JSON"))
     problems += [f"inp.{why}" for _, why in forcing_conflicts(inp)]
     return problems
+
+
+_REPLAY_COVER_FIX = "set it to 'gen' (a file is generated for these dates) or to a file that covers them."
+
+
+def _cover_problems(inp, generated=()):
+    """Dated GPI / IMF files that do not cover the run window (misc.forcing_cover_problem): 'gen',
+    $-values, undated names, unset values and a benchmark JSON (no start/stop) pass."""
+    return [p for p in (forcing_cover_problem(f"inp.{k}", inp.get(k), inp.get("start_time"),
+                                              inp.get("stop_time"), fix=_REPLAY_COVER_FIX)
+                        for k in ("GPI_NCFILE", "IMF_NCFILE") if f"inp.{k}" not in generated) if p]
 
 
 def _source_problems(inp):
@@ -597,6 +656,9 @@ def _default_job_block(options, option_descriptions, account=None, job=None):
             res = {k: copy.deepcopy(d.get("default")) for k, d in desc.items()}
             if _set((given.get("resource") or {}).get("model")):
                 res["model"] = given["resource"]["model"]
+            elif _set(options["simulation"].get("node_type")) and "model" in res:
+                from engage_solver import engage_node_model
+                res["model"] = engage_node_model(hpc, options["simulation"]["node_type"])
             queue = given.get("queue") if _set(given.get("queue")) else (od.get("queue") or {}).get("default")
             probe = dict(options, job={"resource": res, "queue": queue})
             select, ncpus, mpiprocs = select_resource_defaults(probe, option_descriptions)
@@ -647,6 +709,16 @@ def ensure_sections(options):
     return options
 
 
+def _no_duplicate_keys(pairs):
+    """json object_pairs_hook: a key given twice in one object is refused."""
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate key {key!r} (JSON would keep only the last value): keep one of them")
+        out[key] = value
+    return out
+
+
 def read_options_json(path, shown=None):
     """The JSON object in path; ValueError naming the file otherwise."""
     import json
@@ -661,21 +733,25 @@ def read_options_json(path, shown=None):
     except OSError as e:
         raise ValueError(f"{shown} cannot be read ({e.strerror or e})") from None
     try:
-        data = json.loads(text)
+        data = json.loads(text, object_pairs_hook=_no_duplicate_keys)
     except json.JSONDecodeError as e:
         raise ValueError(f"{shown} is not valid JSON (line {e.lineno} column {e.colno}: {e.msg})") from None
+    except ValueError as e:
+        raise ValueError(f"{shown}: {e}") from None
     if not isinstance(data, dict):
         raise ValueError(f"{shown} must be a JSON object")
     return data
 
 
-# Sections that must be objects when present; inp and job may also be null.
+# Sections that must be objects when present; inp and job may also be null (standalone -o only:
+# inp null is a custom deck, job null a derived job block).
 _OBJECT_SECTIONS = (("simulation",), ("model",), ("model", "data"), ("model", "specification"))
 _OBJECT_OR_NULL_SECTIONS = (("inp",), ("job",), ("job", "resource"))
 
 
-def section_problem(options):
-    """An error message for the first section that is present but not an object, else None."""
+def section_problem(options, allow_null=True):
+    """An error message for the first section that is present but not an object, else None.
+    allow_null=False (engage -to) also refuses a null inp / job / job.resource."""
     for path, nullable in ([(p, False) for p in _OBJECT_SECTIONS]
                            + [(p, True) for p in _OBJECT_OR_NULL_SECTIONS]):
         node = options
@@ -684,6 +760,9 @@ def section_problem(options):
         if not isinstance(node, dict) or path[-1] not in node:
             continue
         value = node[path[-1]]
+        if value is None and nullable and not allow_null:
+            return (f"{'.'.join(path)} is null: it must be a JSON object (delete the key, or give {{}}, "
+                    f"for the defaults)")
         if not isinstance(value, dict) and not (nullable and value is None):
             return f"{'.'.join(path)} must be a JSON object"
     return None
@@ -761,6 +840,7 @@ _MANUAL_FORCING = ("KP", "POWER", "CTPOTEN", "F107", "F107A")
 
 def gpi_absent(inp):
     """True when inp has no GPI_NCFILE key and no manual forcing value."""
+    inp = inp or {}
     return "GPI_NCFILE" not in inp and not any(_set(inp.get(k)) for k in _MANUAL_FORCING)
 
 
@@ -797,14 +877,11 @@ def fill_engage_omitted(options, option_descriptions, engage_owned=(), engage=No
             | {"start_time", "stop_time", "segment"}) - set(derived)
     filled = []
     if engage is not None:
+        # modelexe / coupled_modelexe: engage_solver.replay_exes (default builds)
         data, spec = options["model"]["data"], options["model"]["specification"]
-        parent = engage["parentdir"]
-        for key, value in (("modeldir", lambda: tiegcm_env("TIEGCMHOME")),
-                           ("modelexe", lambda: os.path.join(parent, "tiegcm.exe")),
-                           ("coupled_modelexe", lambda: os.path.join(parent, "tiegcm.x"))):
-            if key not in data:
-                data[key] = value()
-                filled.append(f"model.data.{key}")
+        if "modeldir" not in data:
+            data["modeldir"] = tiegcm_env("TIEGCMHOME")
+            filled.append("model.data.modeldir")
         if "zitop" not in spec:
             spec["zitop"] = copy.deepcopy(option_descriptions["model"]["specification"]["zitop"].get("default"))
             filled.append("model.specification.zitop")
@@ -812,7 +889,8 @@ def fill_engage_omitted(options, option_descriptions, engage_owned=(), engage=No
             data["tgcmdata"] = machine_data_dir(engage["hpc_system"])
             if data["tgcmdata"] is None:
                 data["tgcmdata"] = tiegcm_env("TIEGCMDATA")
-                _data_dir_note(engage["hpc_system"], data["tgcmdata"])
+                if engage["hpc_system"] in _machines():
+                    _data_dir_note(engage["hpc_system"], data["tgcmdata"])
             filled.append("model.data.tgcmdata")
     no_gpi = engage is not None and gpi_absent(inp)
     for key in od:
@@ -846,7 +924,7 @@ def _hints(options, option_descriptions):
     if stale:
         hints.append(f"NOTE: model.specification.horires is {options['model']['specification']['horires']} "
                      f"but {', '.join(stale)}: pass --rederive resolution to follow it.")
-    if options.get("job") is not None and options["simulation"]["hpc_system"] != "linux":
+    if options.get("job") is not None and not no_scheduler(options["simulation"]["hpc_system"]):
         hint = machine_hint(options, option_descriptions)
         if hint:
             hints.append(hint)
@@ -859,6 +937,7 @@ def prepare_replay(options, option_descriptions, rederive=()):
     options = copy.deepcopy(options)
     ensure_sections(options)
     account = rederive_pop(options, rederive)
+    settle_machine_job(options, option_descriptions)
     inp = options.get("inp")
     try:
         segment = parse_segment(inp.get("segment")) if inp else None
@@ -871,6 +950,12 @@ def prepare_replay(options, option_descriptions, rederive=()):
         hints = _hints(options, option_descriptions)
     except (ValueError, TypeError, KeyError):
         hints = []                            # a malformed value: validate_options names it
+    try:
+        warning = host_resolved_files_warning(options)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        warning = None                        # a malformed value: validate_options names it
+    if warning:
+        hints.append(warning)
     for hint in hints:
         print(f"{YELLOW}{hint}{RESET}")
     return options
@@ -943,12 +1028,55 @@ def other_cluster(machine):
     from output_solver import CONFIG_DIR
     from jobgen import JobGen
     import socket
-    if machine in (None, "", "linux"):
+    if machine in (None, "") or no_scheduler(machine):
         return False
     try:
         return JobGen(CONFIG_DIR, hostname=socket.gethostname()).name != machine
     except ValueError:
         return False
+
+
+def host_resolved_files_warning(options):
+    """WARNING text when simulation.hpc_system is another cluster and inp data files were resolved
+    on this host (or not found under that machine's tgcmdata), else None."""
+    from output_solver import CONFIG_DIR
+    from jobgen import JobGen
+    import socket
+    hpc = (options.get("simulation") or {}).get("hpc_system")
+    if not other_cluster(hpc):
+        return None
+    try:
+        host = JobGen(CONFIG_DIR, hostname=socket.gethostname()).name
+    except ValueError:
+        return None
+    inp = options.get("inp") or {}
+    if not isinstance(inp, dict):
+        return None
+    host_dir = tiegcm_env("TIEGCMDATA")
+    prefix = host_dir.rstrip("/") + "/" if host_dir else None
+    here = [f"inp.{k}" for k in INP_FILE_KEYS
+            if prefix and isinstance(inp.get(k), str) and inp[k].startswith(prefix)]
+    try:
+        horires = float(((options.get("model") or {}).get("specification") or {}).get("horires"))
+    except (TypeError, ValueError):
+        horires = None
+    wanted = ["HE_COEFS_NCFILE"]
+    if horires is not None and not lbc_other_set(inp):
+        wanted += [k for k in GSWM_PATTERNS if gswm_allowed(k, horires)]
+    missing = [f"inp.{k}" for k in wanted if k in inp and inp[k] is None]
+    if not here and not missing:
+        return None
+    data = (options.get("model") or {}).get("data") or {}
+    tgcm = (data.get("tgcmdata") if isinstance(data, dict) else None) or _machines().get(hpc, {}).get("tgcmdata")
+    text = f"WARNING: simulation.hpc_system is {hpc} but this host is {host}: "
+    if here:
+        text += f"{', '.join(here)} resolved under this host's TIEGCMDATA ({host_dir})"
+    if here and missing:
+        text += " and "
+    if missing:
+        text += f"{', '.join(missing)} not found under {hpc}'s tgcmdata ({tgcm})"
+    return (text + f"; the {hpc} jobs will not find them: set them to {hpc} paths in the tiegcmrun "
+            f"options JSON, or generate the run on {hpc}.")
 
 
 def validate_options(options, option_descriptions, run_dir=None, generated=()):
@@ -977,6 +1105,7 @@ def validate_options(options, option_descriptions, run_dir=None, generated=()):
         except ValueError as e:
             problems.append(str(e))
         problems += check(_forcing_problems, inp)
+        problems += check(_cover_problems, inp, generated)
         if "inp.SOURCE" not in generated:
             problems += check(_source_problems, inp)
         problems += check(window_problems, inp)
@@ -987,7 +1116,7 @@ def validate_options(options, option_descriptions, run_dir=None, generated=()):
             step = inp.get("STEP") if _set(inp.get("STEP")) else resolution_solver(spec["horires"])[3]
             return cadence_problems({k: v for k, v in inp.items() if f"inp.{k}" not in generated}, segment, step)
         problems += check(cadence)
-    if isinstance(options.get("job"), dict) and hpc != "linux":
+    if isinstance(options.get("job"), dict) and not no_scheduler(hpc):
         problems += [p for p in (account_problem(options, option_descriptions),
                                  _queue_problem(options, option_descriptions)) if p]
         if typed_ok:
