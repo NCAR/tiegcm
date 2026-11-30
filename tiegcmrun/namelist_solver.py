@@ -169,7 +169,9 @@ def inp_mxhist(start_time, stop_time, x_hist, mxhist_warn, segment = None):
             mxhist_warn = mxhist_warn +  f"\nFor a Hourly output set MXHIST to {int(mxhist_hour)}"
         if mxhist_min >= 1:
             mxhist_warn = mxhist_warn + f"\nFor a Minutely output set MXHIST to {int(mxhist_min)}"
-        MXHIST = mxhist_day
+        # A window shorter than a day holds fewer histories than a day's worth: fit MXHIST to
+        # it, or the last history (the only one in the final OUTPUT file) is never written.
+        MXHIST = min(mxhist_day, total_seconds / step_seconds)
     else:
         segment_seconds = (segment[0] * 86400) + (segment[1] * 3600) + (segment[2] * 60) + segment[3]
         MXHIST = segment_seconds/step_seconds
@@ -239,14 +241,22 @@ def inp_pri_out(start_time, stop_time, PRIHIST, MXHIST_PRIM, pri_files, histdir,
         raise ValueError(f"Cannot size primary-history files: PRIHIST step ({step_seconds}s) * MXHIST_PRIM ({MXHIST_PRIM}) is zero.")
 
     number_of_files = ceil(total_seconds / data_per_file_seconds)
-    if number_of_files == 1:
+    if number_of_files == 1 and total_seconds // step_seconds < int(MXHIST_PRIM):
+        # output.F opens the next file only once MXHIST_PRIM histories are on the current one:
+        # here every history of the window fits in the first file, the only one written.
+        pri_files_n = pri_files
+        OUTPUT = f"'{histdir}/{run_name}_temp_{'{:02d}'.format(pri_files)}.nc'"
+    elif number_of_files == 1:
         pri_files_n = pri_files + 1
         OUTPUT = f"'{histdir}/{run_name}_temp_{'{:02d}'.format(pri_files)}.nc' , '{histdir}/{run_name}_prim_{'{:02d}'.format(pri_files+1)}.nc'"
     else:
         # A continuation segment starts at pri_files + 1: prim_<pri_files> is its SOURCE and
-        # output.F opens OUTPUT(1) with 'REPLACE'.
+        # output.F opens OUTPUT(1) with 'REPLACE'. numfiles.F counts PRISTART..PRISTOP inclusive,
+        # so the window writes total/step + 1 histories; list exactly the files they fill (the
+        # job's post-check waits for the last one named).
         first = pri_files + 1 if pri_files > 0 else 0
-        pri_files_n = first + number_of_files
+        n_hist = int(total_seconds // step_seconds) + 1
+        pri_files_n = first + ceil(n_hist / int(MXHIST_PRIM)) - 1
         PRIM_0 = f"{histdir}/{run_name}_prim_{'{:02d}'.format(first)}.nc"
         PRIM_N = f"{histdir}/{run_name}_prim_{'{:02d}'.format(pri_files_n)}.nc"
         _check_to_form("OUTPUT", PRIM_0, PRIM_N)
@@ -273,7 +283,8 @@ def inp_sec_out(start_time, stop_time, SECHIST, MXHIST_SECH, sec_files, histdir,
     # numfiles.F counts SECSTART..SECSTOP inclusive, so exactly MXHIST_SECH + 1 histories need 2 files.
     overflow = total_seconds // step_seconds + 1 > int(MXHIST_SECH)
     sec_files_start = sec_files + 1
-    sec_files_end = sec_files_start + number_of_files
+    # list exactly the files the window's histories fill
+    sec_files_end = sec_files_start + ceil((total_seconds // step_seconds + 1) / int(MXHIST_SECH)) - 1
     if (number_of_files == 1 or number_of_files == 0) and not overflow:
         SECOUT = f"'{histdir}/{run_name}_sech_{'{:02d}'.format(sec_files_start)}.nc'"
         sec_files_end = sec_files_start
@@ -380,10 +391,16 @@ def forcing_conflicts(inp):
     """[(FIELD, reason)] for forcing values inp gives that input.F inp_solar refuses."""
     other = _other_input_text(inp)
     if _potential_model(inp).startswith("HEELIS"):
+        conflicts = []
         if _nl_value_set(inp.get("IMF_NCFILE")):
-            return [("IMF_NCFILE", "IMF_NCFILE is read only by a WEIMER run: set inp.IMF_NCFILE to "
-                                   "null for HEELIS")]
-        return []
+            conflicts.append(("IMF_NCFILE", "IMF_NCFILE is read only by a WEIMER run: set inp.IMF_NCFILE "
+                                            "to null for HEELIS"))
+        # input.F inp_solar: 'Cannot provide namelist KP and both POWER and CTPOTEN' (also with a GPI file)
+        if all(_given(inp, k, other) for k in ("KP", "POWER", "CTPOTEN")):
+            conflicts.append(("KP", "KP cannot be given together with both POWER and CTPOTEN (the model "
+                                    "stops: KP stands in for the one that is missing): set inp.KP, or one "
+                                    "of inp.POWER and inp.CTPOTEN, to null"))
+        return conflicts
     if not _potential_model(inp).startswith("WEIMER"):
         return []
     conflicts = []
@@ -396,9 +413,9 @@ def forcing_conflicts(inp):
         conflicts.append(("CTPOTEN", "CTPOTEN cannot be given for a WEIMER run (the Weimer model "
                                      "computes it): set inp.CTPOTEN to null"))
     if _nl_value_set(inp.get("IMF_NCFILE")) and all(_given(inp, n, other) for n in _IMF_PARAMS):
-        conflicts.append(("IMF_NCFILE", "an IMF run cannot also give all of BXIMF, BYIMF, BZIMF, "
-                                        "SWDEN and SWVEL (at least one must come from the IMF "
-                                        "file): set one of them to null"))
+        conflicts.append(("IMF_NCFILE", "IMF_NCFILE is set: an IMF run cannot also give all of BXIMF, "
+                                        "BYIMF, BZIMF, SWDEN and SWVEL (at least one must come from the "
+                                        "IMF file): set one of them to null"))
     return conflicts
 
 

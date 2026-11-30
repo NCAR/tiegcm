@@ -23,120 +23,49 @@
 
     "job": {
         "_common": {},
-        "derecho": {
+        "_machine": {
             "project_code": {
                 "LEVEL": "BENCH",
                 "type": "name",
                 "prompt": "Project Code",
                 "default": null,
-                "description": "The PBS account (#PBS -A) the jobs are charged to. Required; there is no shared default.",
-                "warning": null
-            },
-            "queue": {
-                "LEVEL": "INTERMEDIATE",
-                "type": "str",
-                "prompt": "PBS queue name",
-                "default": "main",
-                "valids": ["develop", "main"],
-                "description": null,
-                "warning": null
-            },
-            "job_priority": {
-                "LEVEL": "INTERMEDIATE",
-                "type": "str",
-                "prompt": "PBS job priority",
-                "default": "regular",
-                "valids": ["premium", "regular", "economy"],
-                "description": null,
-                "warning": null
-            },
-            "resource": {
-                "select": {
-                    "LEVEL": "EXPERT",
-                    "type": "int",
-                    "min": 1,
-                    "prompt": "Number of nodes to request",
-                    "default": null,
-                    "description": null,
-                    "warning": null
-                },
-                "ncpus": {
-                    "LEVEL": "EXPERT",
-                    "type": "int",
-                    "min": 1,
-                    "prompt": "Number of cores per node",
-                    "default": null,
-                    "description": null,
-                    "warning": null
-                },
-                "mpiprocs": {
-                    "LEVEL": "EXPERT",
-                    "type": "int",
-                    "min": 1,
-                    "prompt": "Number of MPI ranks per node",
-                    "default": null,
-                    "description": null,
-                    "warning": null
-                }               
-            },
-            "walltime": {
-                "LEVEL": "BASIC",
-                "type": "hms",
-                "prompt": "WARNING: You are responsible for ensuring that the wall time is sufficient to run a segment of your simulation!\nRequested wall time for each PBS job segment (HH:MM:SS)",
-                "default": "12:00:00",
-                "description": null,
-                "warning": "Maximum walltime is 12:00:00."
-            },
-            "nprocs": {
-                "LEVEL": "EXPERT",
-                "type": "int",
-                "min": 1,
-                "prompt": "nprocs (nnodes * mpiprocs)",
-                "default": null,
-                "description": null,
-                "warning": null
-            },
-            "other_job": {
-                "LEVEL": "EXPERT",
-                "type": "lines",
-                "prompt": "Additional settings or env variables",
-                "default": [null],
-                "description": null,
-                "warning": null
-            }
-        },
-        "aitken": {
-            "project_code": {
-                "LEVEL": "BENCH",
-                "type": "name",
-                "prompt": "Project Code",
-                "default": null,
-                "description": "The PBS account (#PBS -A) the jobs are charged to. Defaults to your login name (config/machines.yaml account_default).",
+                "description": "The {scheduler} account ({account_directive}) the jobs are charged to.",
                 "warning": null
             },
             "group_list": {
                 "LEVEL": "BASIC",
                 "type": "name",
-                "prompt": "PBS group list",
-                "default": null
+                "prompt": "{scheduler} group list",
+                "default": null,
+                "description": "The group the jobs are charged to (-W group_list). Asked on a machine whose config/machines.yaml job_prompt_extra names group_list.",
+                "warning": null
             },
             "queue": {
-                "LEVEL": "BENCH",
+                "LEVEL": "INTERMEDIATE",
                 "type": "str",
-                "prompt": "PBS queue name",
-                "default": "normal",
-                "valids": ["low", "normal", "long", "debug", "devel"],
-                "description": null,
+                "prompt": "{scheduler} queue name",
+                "default": null,
+                "valids": null,
+                "description": "The machine's queues and default come from config/machines.yaml (queues, queue_default).",
+                "warning": null
+            },
+            "job_priority": {
+                "LEVEL": "INTERMEDIATE",
+                "type": "str",
+                "prompt": "{scheduler} job priority",
+                "default": null,
+                "valids": null,
+                "description": "Asked on a machine whose config/machines.yaml job_prompt_extra names job_priority (values: job_priorities, default: job_priority_default).",
                 "warning": null
             },
             "resource": {
                 "model": {
                     "LEVEL": "EXPERT",
                     "type": "str",
-                    "prompt": "System on PFE to use",
-                    "default": "mil_ait",
-                    "valids": ["mil_ait", "rom_ait", "cas_ait"],
-                    "description": null,
+                    "prompt": "Node model ({scheduler} :model=)",
+                    "default": null,
+                    "valids": null,
+                    "description": "The node type's model tag (config/machines.yaml node_types); asked on a machine whose job_prompt_extra names model. Under engage it follows simulation.node_type.",
                     "warning": null
                 },
                 "select": {
@@ -162,18 +91,18 @@
                     "type": "int",
                     "min": 1,
                     "prompt": "Number of MPI ranks per node",
-                    "default": "ncpus",
+                    "default": null,
                     "description": null,
                     "warning": null
                 }
             },
             "walltime": {
-                "LEVEL": "BENCH",
+                "LEVEL": "BASIC",
                 "type": "hms",
-                "prompt": "WARNING: You are responsible for ensuring that the wall time is sufficient to run a segment of your simulation!\nRequested wall time for each PBS job segment (HH:MM:SS)",
-                "default": "08:00:00",
+                "prompt": "WARNING: You are responsible for ensuring that the wall time is sufficient to run a segment of your simulation!\nRequested wall time for each {scheduler} job segment (HH:MM:SS)",
+                "default": null,
                 "description": null,
-                "warning": "Maximum walltime on the normal queue is 08:00:00."
+                "warning": null
             },
             "nprocs": {
                 "LEVEL": "EXPERT",
@@ -189,13 +118,13 @@
                 "type": "lines",
                 "prompt": "Commands to add local module PATH",
                 "default": [null],
-                "description": "Job lines that export a prefix of user-built libraries (PREFIX, LIBRARY_PATH, LD_LIBRARY_PATH, CPATH, PATH). The default comes from config/machines.yaml aitken local_prefix."
+                "description": "Job lines that export a prefix of user-built libraries (PREFIX, LIBRARY_PATH, LD_LIBRARY_PATH, CPATH, PATH). The default comes from config/machines.yaml local_prefix. Asked on a machine whose job_prompt_extra names local_modules."
             },
             "other_job": {
                 "LEVEL": "EXPERT",
                 "type": "lines",
                 "prompt": "Additional settings or env variables",
-                "default": ["setenv MPI_TYPE_DEPTH 32"],
+                "default": [null],
                 "description": null,
                 "warning": null
             }
@@ -217,7 +146,7 @@
                 "type": "path",
                 "prompt": "Root directory for all files for execution",
                 "default": null,
-                "description":  "The parent directory of all the run's files (default '.', the current directory; 'none' puts everything in one directory). Generated files refer to it with relative paths; each job cds to its working directory by absolute path, so after moving the directory replay the JSON from its new place (tiegcmrun --clobber -o <parentdir>/stdout/tiegcmrun_parameters.json).",
+                "description":  "The parent directory of all the run's files (default '.', the current directory; 'none' puts everything in one directory). Generated files refer to it with relative paths; each job cds to its working directory by absolute path, so after moving the directory replay the JSON from its new place (tiegcmrun --clobber -o <parentdir>/stdout/tiegcmrun_parameters.json). With --onlycompile it is the build directory (default <modeldir>/tiegcm_<res>; objects in exec/, the executable tiegcm.exe beside it).",
                 "warning": null
             },
             "execdir": {
@@ -281,7 +210,7 @@
                 "type": "path",
                 "prompt": "Standalone Executable",
                 "default": null,
-                "description": "An existing standalone executable, or the name to build it as (--compile). It must be a real executable, and its kind and grid are checked: a coupled build, or one built for another resolution, is a warning on a standalone run and is refused under engage.",
+                "description": "The TIE-GCM executable the jobs launch. One build per horizontal resolution serves standalone and coupled runs (the model decides at run time); build it with tiegcmrun.py -oc, which puts it in <modeldir>/tiegcm_<res>/tiegcm.exe. Default <execdir>/tiegcm.exe. It must be a real executable; one built for another resolution is a warning on a standalone run. Under engage it is the spin-up resolution's build (D: spin-up and coupled), default $TIEGCMHOME/tiegcm_<res>/tiegcm.exe; a build kept elsewhere: answer its path (or ln -s <dir> $TIEGCMHOME/tiegcm_<res>). A missing build, a non-executable or one for another grid is re-asked; tiegcmrun links the answer into the run directory as tiegcm_<res>.exe and the jobs run the link.",
                 "warning": null
             },
             "coupled_modelexe": {
@@ -289,7 +218,7 @@
                 "type": "path",
                 "prompt": "Coupled Executable",
                 "default": null,
-                "description": "An existing coupled executable (built with --coupling), or the name to build it as. engage refuses a standalone build (voltron would wait for it until walltime) or one built for another resolution than the coupled grid; tiegcmrun --coupling alone only warns. Under engage it usually sits in the run directory and the coupled jobs name it ./tiegcm.x.",
+                "description": "The executable of the coupled TIE-GCM jobs under engage: the tiegcm_<res> build at the coupled grid of the GAMERA grid (Q 1.25, O 0.625 degrees; D asks one executable for both), default $TIEGCMHOME/tiegcm_<res>/tiegcm.exe, built with tiegcmrun.py -oc at that resolution; a build kept elsewhere: answer its path (or ln -s <dir> $TIEGCMHOME/tiegcm_<res>). One built for another resolution or without the MAGE coupling symbols is re-asked. tiegcmrun links it into the run directory as tiegcm_<res>.exe and the coupled jobs run the link.",
                 "warning": null
             }
         },
@@ -556,7 +485,7 @@
             "LEVEL": "BASIC",
             "type": "str_list",
             "prompt": "Secondary Output Fields",
-            "default": ["TN","UN","VN","O2","O1","HE","N2","N2D","N4S","NO","NE","Z","WN","DEN","TEC"],
+            "default": ["TN","UN","VN","O2","O1","HE","N2","N2D","N4S","NO","NE","Z","WN","DEN","TEC","O_N2"],
             "description": "Names of history fields to be outputted. These may be either fields that are also saved on primary histories (so-called 'prognostic' fields), fields that have been requested via addfld calls in the source code, or fields available via the diagnostics module. Typed names replace this default list (further lines add to it). Names are checked against the model source; an unknown name is refused with the valid names listed.",
             "warning": null
         },
